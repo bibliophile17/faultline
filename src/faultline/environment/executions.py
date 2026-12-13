@@ -65,6 +65,17 @@ def _move(db: sqlite3.Connection, request_id: str, old: str, new: ExecutionState
         raise RuntimeError(f"attempt {request_id} was not in state {old}")
 
 
+def _fence(db: sqlite3.Connection, attempts: list[tuple[str, str]]) -> None:
+    """Close open attempts so that they can never commit."""
+    for request_id, state in attempts:
+        if state in OPEN_STATES:
+            _move(db, request_id, state, ExecutionState.INTERRUPTED)
+            db.execute(
+                "UPDATE requests SET status = ? WHERE request_id = ? AND status = ?",
+                (RequestStatus.REJECTED, request_id, RequestStatus.RECEIVED),
+            )
+
+
 class ExecutionStore:
     def __init__(self, path: Path, busy_timeout: float = 10.0) -> None:
         if not path.is_file():
@@ -100,13 +111,7 @@ class ExecutionStore:
             if any(state == ExecutionState.FAILED for _, _, state in attempts):
                 return Decision(action=Action.ALREADY_FAILED)
 
-            for request_id, _, state in attempts:
-                if state in OPEN_STATES:
-                    _move(db, request_id, state, ExecutionState.INTERRUPTED)
-                    db.execute(
-                        "UPDATE requests SET status = ? WHERE request_id = ? AND status = ?",
-                        (RequestStatus.REJECTED, request_id, RequestStatus.RECEIVED),
-                    )
+            _fence(db, [(request_id, state) for request_id, _, state in attempts])
             if len(attempts) >= max_attempts:
                 return Decision(action=Action.EXHAUSTED)
             request_id = new_id()
@@ -116,6 +121,31 @@ class ExecutionStore:
                 (request_id, operation_id, operation.model_dump_json(), ExecutionState.QUEUED),
             )
             return Decision(action=Action.START, request_id=request_id)
+
+    def settle(self, operation_id: str, operation: Operation) -> ExecutionState:
+        """Stop an operation: fence open attempts, then report what the environment shows."""
+        with transaction(self.path, self.busy_timeout) as db:
+            rows = db.execute(
+                "SELECT request_id, state, operation FROM executions WHERE operation_id = ?",
+                (operation_id,),
+            ).fetchall()
+            if any(_OPERATION.validate_json(payload) != operation for _, _, payload in rows):
+                raise OperationConflict(operation_id)  # not ours to fence
+            attempts = [(request_id, state) for request_id, state, _ in rows]
+            _fence(db, attempts)
+            statuses = {
+                row[0]
+                for row in db.execute(
+                    "SELECT status FROM requests WHERE operation_id = ?", (operation_id,)
+                )
+            }
+        if RequestStatus.COMMITTED in statuses:
+            return ExecutionState.COMMITTED
+        if RequestStatus.RECEIVED in statuses:  # written outside the protocol
+            return ExecutionState.UNKNOWN
+        if any(state == ExecutionState.FAILED for _, state in attempts):
+            return ExecutionState.FAILED
+        return ExecutionState.INTERRUPTED
 
     def claim(self, request_id: str) -> int | None:
         """QUEUED -> RUNNING and record the request. None means this attempt was fenced."""

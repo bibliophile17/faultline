@@ -1,6 +1,7 @@
 """One process, one attempt. The operation is read from the database, not from argv."""
 
 import sys
+import time
 from pathlib import Path
 
 from faultline.environment.executions import ExecutionStore
@@ -24,6 +25,8 @@ def main(argv: list[str]) -> int:
         return FENCED_EXIT_CODE
     trigger(fault, Point.AFTER_COMMIT)
     print(response.model_dump_json(), flush=True)  # the acknowledgement
+    # CPU time of this whole process so far, including interpreter start-up.
+    print(f"cpu_ns={time.process_time_ns()}", flush=True)
     return 0
 
 

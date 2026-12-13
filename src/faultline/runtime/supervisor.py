@@ -14,6 +14,29 @@ from faultline.faults.process import ProcessFault
 from faultline.runtime.states import ExecutionState
 
 _REAP_TIMEOUT = 30.0
+CPU_PREFIX = "cpu_ns="
+
+
+def worker_command(path: Path, request_id: str, fault: ProcessFault | None) -> list[str]:
+    command = [sys.executable, "-m", "faultline.runtime.worker", str(path), request_id]
+    if fault is not None:
+        command.append(fault.model_dump_json())
+    return command
+
+
+def parse_output(output: str) -> tuple[ToolResponse | None, int | None]:
+    """(acknowledgement, worker CPU ns). Missing or garbled parts are None."""
+    acknowledgement: ToolResponse | None = None
+    cpu_ns: int | None = None
+    for line in output.splitlines():
+        if line.startswith(CPU_PREFIX) and line[len(CPU_PREFIX) :].isdigit():
+            cpu_ns = int(line[len(CPU_PREFIX) :])
+            continue
+        try:
+            acknowledgement = ToolResponse.model_validate_json(line, strict=False)
+        except ValidationError:
+            continue  # not an acknowledgement: the environment decides
+    return acknowledgement, cpu_ns
 
 
 class WorkerReport(Model):
@@ -77,15 +100,7 @@ class Supervisor:
             workers.append(self._launch(decision.request_id, fault))
 
     def _launch(self, request_id: str, fault: ProcessFault | None) -> WorkerReport:
-        command = [
-            sys.executable,
-            "-m",
-            "faultline.runtime.worker",
-            str(self.store.path),
-            request_id,
-        ]
-        if fault is not None:
-            command.append(fault.model_dump_json())
+        command = worker_command(self.store.path, request_id, fault)
         killed = False
         with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
             try:
@@ -97,10 +112,7 @@ class Supervisor:
             except BaseException:
                 process.kill()  # do not leave a worker behind on Ctrl+C
                 raise
-        try:
-            acknowledgement = ToolResponse.model_validate_json(output.strip(), strict=False)
-        except ValidationError:
-            acknowledgement = None  # missing or garbled: the environment decides
+        acknowledgement, _ = parse_output(output)
         return WorkerReport(
             request_id=request_id,
             exit_code=process.returncode,

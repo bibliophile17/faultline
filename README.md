@@ -2,7 +2,7 @@
 
 A laboratory for checking whether an agent's success claim matches what actually happened.
 
-## Status: Phase 2 (worker processes and recovery)
+## Status: Phase 3 (async execution)
 
 Verified on Linux, Python 3.12. Windows has not been verified.
 
@@ -15,8 +15,28 @@ Verified on Linux, Python 3.12. Windows has not been verified.
 - Injected process faults: exit, hang or pause at four named points
 - Recovery that observes, fences old attempts and reserves a new one in one transaction
 
-Not implemented: agent loop, async orchestration, cancellation, traces, policy
-comparison, sandboxing, benchmarks.
+Added in Phase 3 (`WorkerPool`):
+
+- asyncio dispatch with a fixed number of consumers and a bounded queue
+- `submit()` blocks when the queue is full, or raises `PoolFull` with `wait=False`
+- Cancellation, per-attempt timeout, per-job deadline, drain or cancel on close
+- Append-only `events` table, written by the pool only
+- Queue wait, run time, attempt duration and worker CPU time
+
+Not implemented: agent loop, trace inspection, diff and replay, policy comparison,
+sandboxing, benchmarks, token cost.
+
+## Pool behaviour
+
+- Cancel means stop, fence, then report what the database shows. `cancelled=True` with
+  `state=committed` is possible: cancellation does not undo an effect.
+- Jobs are shared by `operation_id`. Cancelling one handle cancels the shared job.
+- The job deadline starts when a job starts, not while it is queued.
+- A database step already running in a thread is finished before cancellation proceeds.
+- `worker_cpu_ns` sums only workers that reported it. Crashed or killed workers are
+  counted in `unmeasured_workers`, not treated as zero.
+- Events are diagnostics. Recovery never reads them; unflushed events are lost if the
+  parent dies; failed writes are counted in `dropped_events`.
 
 ## Recovery guarantee and its conditions
 
@@ -44,6 +64,7 @@ mypy
 pytest
 python examples\phase1_demo.py
 python examples\phase2_recovery_demo.py
+python examples\phase3_pool_demo.py
 ```
 
 If activation is blocked: `Set-ExecutionPolicy -Scope Process RemoteSigned`.
@@ -55,6 +76,10 @@ If activation is blocked: `Set-ExecutionPolicy -Scope Process RemoteSigned`.
 - Crash tests cover process death and kill, not power loss or disk faults.
 - Concurrent supervisors for one operation are safe but can interrupt each other.
 - A rejected operation is final for that `operation_id`.
+- One pool assumes one event loop and one thread. There is no cross-process job queue,
+  and queued jobs are not persisted.
+- Cancelling the task that is itself running `close()` is not handled or tested.
+- The synchronous `Supervisor` records no events.
 - Killing the parent does not kill its workers; fencing stops late commits.
 - An unfenceable in-flight request (written outside the protocol) stays unknown
   until someone resolves it. There is no resolution tool.
