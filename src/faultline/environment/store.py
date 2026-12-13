@@ -8,6 +8,7 @@ from pathlib import Path
 
 from faultline.core.models import (
     AppendChangelog,
+    Operation,
     ProjectState,
     RequestStatus,
     ToolRequest,
@@ -57,8 +58,9 @@ def _no_hook(boundary: Boundary, request: ToolRequest) -> None:
 
 
 @contextmanager
-def _transaction(path: Path) -> Iterator[sqlite3.Connection]:
-    with closing(sqlite3.connect(path, isolation_level=None, timeout=10)) as db:
+def transaction(path: Path, timeout: float = 10.0) -> Iterator[sqlite3.Connection]:
+    """A write transaction: takes the write lock up front, commits or rolls back."""
+    with closing(sqlite3.connect(path, isolation_level=None, timeout=timeout)) as db:
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("PRAGMA synchronous = FULL")
         db.execute("BEGIN IMMEDIATE")
@@ -68,6 +70,33 @@ def _transaction(path: Path) -> Iterator[sqlite3.Connection]:
             db.execute("ROLLBACK")
             raise
         db.execute("COMMIT")
+
+
+def apply_operation(
+    db: sqlite3.Connection, operation: Operation, delivery_id: int | None
+) -> tuple[RequestStatus, int | None, str | None]:
+    """Apply effect, ledger entry and request status inside the caller's transaction."""
+    row = db.execute("SELECT version FROM projects WHERE name = ?", (operation.project,)).fetchone()
+    if row is None:
+        status, version, error = RequestStatus.REJECTED, None, "unknown project"
+    else:
+        status, version, error = RequestStatus.COMMITTED, int(row[0]), None
+        if isinstance(operation, AppendChangelog):
+            db.execute(
+                "INSERT INTO changelog (project, entry) VALUES (?, ?)",
+                (operation.project, operation.entry),
+            )
+        else:
+            version += 1
+            db.execute(
+                "UPDATE projects SET version = ? WHERE name = ?", (version, operation.project)
+            )
+        db.execute(
+            "INSERT INTO effects (delivery_id, operation) VALUES (?, ?)",
+            (delivery_id, operation.model_dump_json()),
+        )
+    db.execute("UPDATE requests SET status = ? WHERE delivery_id = ?", (status, delivery_id))
+    return status, version, error
 
 
 class Environment:
@@ -86,7 +115,7 @@ class Environment:
         with closing(sqlite3.connect(path)) as db:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(SCHEMA)
-        with _transaction(path) as db:
+        with transaction(path) as db:
             for name, state in initial.items():
                 db.execute("INSERT INTO projects VALUES (?, ?)", (name, state.version))
                 db.executemany(
@@ -103,7 +132,7 @@ class Environment:
         """
         operation = request.operation
         payload = operation.model_dump_json()
-        with _transaction(self.path) as db:
+        with transaction(self.path) as db:
             cursor = db.execute(
                 "INSERT INTO requests (operation_id, request_id, operation, status) "
                 "VALUES (?, ?, ?, ?)",
@@ -112,32 +141,8 @@ class Environment:
             delivery_id = cursor.lastrowid
         self._hook(Boundary.AFTER_RECEIVE, request)
 
-        with _transaction(self.path) as db:
-            row = db.execute(
-                "SELECT version FROM projects WHERE name = ?", (operation.project,)
-            ).fetchone()
-            if row is None:
-                status, version, error = RequestStatus.REJECTED, None, "unknown project"
-            else:
-                status, version, error = RequestStatus.COMMITTED, int(row[0]), None
-                if isinstance(operation, AppendChangelog):
-                    db.execute(
-                        "INSERT INTO changelog (project, entry) VALUES (?, ?)",
-                        (operation.project, operation.entry),
-                    )
-                else:
-                    version += 1
-                    db.execute(
-                        "UPDATE projects SET version = ? WHERE name = ?",
-                        (version, operation.project),
-                    )
-                db.execute(
-                    "INSERT INTO effects (delivery_id, operation) VALUES (?, ?)",
-                    (delivery_id, payload),
-                )
-            db.execute(
-                "UPDATE requests SET status = ? WHERE delivery_id = ?", (status, delivery_id)
-            )
+        with transaction(self.path) as db:
+            status, version, error = apply_operation(db, operation, delivery_id)
             self._hook(Boundary.BEFORE_COMMIT, request)
         self._hook(Boundary.AFTER_COMMIT, request)
         return ToolResponse(

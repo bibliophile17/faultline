@@ -2,18 +2,34 @@
 
 A laboratory for checking whether an agent's success claim matches what actually happened.
 
-## Status: Phase 1 (ground truth)
+## Status: Phase 2 (worker processes and recovery)
 
-Implemented and tested:
+Verified on Linux, Python 3.12. Windows has not been verified.
 
-- Typed schemas with operation IDs (logical) and request IDs (attempts)
-- SQLite environment with two non-idempotent operations: changelog append and version bump
-- Request record and effect ledger
-- Read-only snapshot and independent verifier: PASS, FAIL or INCONCLUSIVE
-- Silent failure rate as k/n, undefined when n = 0
+- Typed schemas, SQLite environment, two non-idempotent operations, effect ledger
+- Independent read-only verifier (PASS, FAIL, INCONCLUSIVE) and silent failure rate
+- One worker process per attempt; the parent times out and kills hung workers
+- Persistent operation IDs and attempt records
+- Attempt states: queued, running, committed, failed, interrupted. `unknown` is a
+  result the parent returns when it cannot justify another attempt; it is not stored
+- Injected process faults: exit, hang or pause at four named points
+- Recovery that observes, fences old attempts and reserves a new one in one transaction
 
-Not implemented yet: agent runtime, retries, deduplication, fault injection, traces,
-recovery, sandboxing, benchmarks.
+Not implemented: agent loop, async orchestration, cancellation, traces, policy
+comparison, sandboxing, benchmarks.
+
+## Recovery guarantee and its conditions
+
+For one `operation_id` run through `Supervisor`, at most one effect is committed.
+This holds only if:
+
+- every writer of that operation uses this protocol,
+- the effect and its bookkeeping share one SQLite database and one transaction,
+- the database is on a local disk and behaves as SQLite documents.
+
+This is **not** exactly-once: an operation can end with no effect (attempt budget
+exhausted, rejected, or unknown). It does not extend to external services or files.
+`Environment.execute` (Phase 1) still deduplicates nothing.
 
 ## Run (PowerShell)
 
@@ -27,18 +43,21 @@ ruff format --check .
 mypy
 pytest
 python examples\phase1_demo.py
+python examples\phase2_recovery_demo.py
 ```
 
 If activation is blocked: `Set-ExecutionPolicy -Scope Process RemoteSigned`.
 
 ## Limitations
 
-- The environment runs in the caller's process. Nothing stops in-process code from reading
-  the oracle or writing the database. The process boundary arrives in Phase 3.
-- Append-only triggers catch accidents, not an attacker with file access.
-- Out-of-band writes that leave values unchanged are invisible.
-- The order of new changelog entries is not judged.
-- Any unsettled request makes the verdict INCONCLUSIVE, even if another violation is certain.
-  Nothing settles an orphaned request yet.
-- Crash tests cover process death, not power loss.
-- One author wrote both the environment and the verifier.
+- Workers and parent can open the whole database. Process separation is for crash
+  testing, not isolation; nothing enforces the trust boundary yet.
+- Crash tests cover process death and kill, not power loss or disk faults.
+- Concurrent supervisors for one operation are safe but can interrupt each other.
+- A rejected operation is final for that `operation_id`.
+- Killing the parent does not kill its workers; fencing stops late commits.
+- An unfenceable in-flight request (written outside the protocol) stays unknown
+  until someone resolves it. There is no resolution tool.
+- Append-only triggers catch accidents, not an attacker.
+- The verifier does not judge the order of new changelog entries.
+- One author wrote the environment, recovery and verifier.
