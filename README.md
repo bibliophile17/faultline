@@ -70,6 +70,13 @@ python examples\phase5_context_demo.py
 - Without a Linux Docker daemon that enforces the limits, plus the image, it raises
   `SandboxUnavailable`. It never runs on the host instead
 
+**Out-of-memory detection.** Docker's `OOMKilled` flag can be false when the killed
+process is a child of the container's init. A small wrapper in each container also reads
+the kernel's `oom_kill` counter. A run is `out_of_memory` if Docker sets its flag, or the
+command exited non-zero and the counter is above zero. Exit 137 alone is `failed`. The
+wrapper uses some of the memory limit, and code in the sandbox could forge its report, so
+the classification is diagnostic, not evidence.
+
 Verified against Docker Engine 29.1.3 on Linux with cgroup v1, using a locally assembled
 image because no registry was reachable. **`docker/Dockerfile`, cgroup v2, Docker
 Desktop, Windows and the CI sandbox job have not been run.**

@@ -1,6 +1,7 @@
 """Real containers. Assumes no other FAULTLINE sandbox is running on this daemon."""
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -90,8 +91,8 @@ def test_concurrent_runs_do_not_share_files_or_processes() -> None:
         )
 
     a, b = asyncio.run(main())
-    assert a.stdout.split() == [b"['a']", b"2"]  # init and this python only
-    assert b.stdout.split() == [b"['b']", b"2"]
+    assert a.stdout.split() == [b"['a']", b"3"]  # init, guard and this python only
+    assert b.stdout.split() == [b"['b']", b"3"]
 
 
 # Resource limits
@@ -100,6 +101,35 @@ def test_concurrent_runs_do_not_share_files_or_processes() -> None:
 def test_memory_limit() -> None:
     result = python("x = bytearray(512 * 1024 * 1024)", Limits(memory_mb=64, disk_mb=8))
     assert result.outcome is Outcome.OUT_OF_MEMORY
+
+
+class _FlagUnset(DockerSandbox):
+    """Docker reporting OOMKilled=false, as seen in CI when a child process is killed."""
+
+    async def _cli(self, *arguments: str) -> tuple[int, str, str]:
+        code, out, err = await super()._cli(*arguments)
+        if arguments[0] == "inspect":
+            out = json.dumps(json.loads(out) | {"OOMKilled": False})
+        return code, out, err
+
+
+def test_memory_kill_is_detected_without_dockers_flag() -> None:
+    sandbox = _FlagUnset(Limits(memory_mb=64, disk_mb=8))
+    result = asyncio.run(sandbox.run(["python", "-c", "x = bytearray(512 * 1024 * 1024)"]))
+    assert (result.outcome, result.exit_code) == (Outcome.OUT_OF_MEMORY, 137)
+    assert leftover_containers() == []
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
+        "raise SystemExit(137)",
+    ],
+)
+def test_exit_137_without_a_memory_kill_is_an_ordinary_failure(code: str) -> None:
+    result = python(code)
+    assert (result.outcome, result.exit_code) == (Outcome.FAILED, 137)
 
 
 def test_disk_limit() -> None:

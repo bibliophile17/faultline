@@ -14,6 +14,7 @@ from pydantic import Field, model_validator
 
 from faultline.core.models import Model, new_id
 from faultline.runtime.asyncutil import finish
+from faultline.sandbox import guard
 from faultline.tracing.events import EventKind, EventLog
 
 LABEL = "faultline.sandbox"
@@ -21,6 +22,7 @@ DEFAULT_IMAGE = "faultline-sandbox:0.1"
 _CLI_TIMEOUT = 60.0
 _STDERR_KEEP = 4096
 MiB = 1024 * 1024
+_GUARD_SOURCE = Path(guard.__file__).read_text(encoding="utf-8")
 
 
 class SandboxUnavailable(RuntimeError):
@@ -64,7 +66,33 @@ class ExecResult(Model):
     stdout: bytes
     stderr: str
     duration_ns: int
+    docker_oom_flag: bool = False  # Docker's .State.OOMKilled
+    oom_kills: int | None = None  # kernel counter; None if it could not be reported
     dropped_events: int = 0  # trace rows that could not be written
+
+
+def split_report(stderr: bytes, nonce: str) -> tuple[bytes, int | None]:
+    """Remove the guard's report from stderr and return the OOM-kill count."""
+    marker = f"\n{guard.PREFIX} {nonce} oom_kill=".encode()
+    before, found, after = stderr.rpartition(marker)
+    if not found:
+        return stderr, None
+    value, _, rest = after.partition(b"\n")
+    return before + rest, int(value) if value.isdigit() else None
+
+
+def classify(
+    *, output_overflow: bool, timed_out: bool, oom_flag: bool, oom_kills: int | None, exit_code: int
+) -> Outcome:
+    """Exit code 137 alone is never treated as out of memory."""
+    if output_overflow:
+        return Outcome.OUTPUT_LIMIT
+    if timed_out:
+        return Outcome.TIMEOUT
+    # A command that survived the loss of a child and exited 0 counts as succeeded.
+    if oom_flag or (exit_code != 0 and oom_kills):
+        return Outcome.OUT_OF_MEMORY
+    return Outcome.OK if exit_code == 0 else Outcome.FAILED
 
 
 def container_flags(limits: Limits) -> list[str]:
@@ -172,10 +200,18 @@ class DockerSandbox:
                 )
             started = time.perf_counter_ns()
             outcome, exit_code, removed = Outcome.ERROR, None, False
+            oom_flag, oom_kills = False, None
             name = f"faultline-{run_id}"
             try:
                 try:
-                    outcome, exit_code, stdout, stderr = await self._execute(name, command, stdin)
+                    (
+                        outcome,
+                        exit_code,
+                        stdout,
+                        stderr,
+                        oom_flag,
+                        oom_kills,
+                    ) = await self._execute(run_id, name, command, stdin)
                 finally:
                     removed = await finish(self._remove(name))
             except asyncio.CancelledError:
@@ -190,6 +226,8 @@ class DockerSandbox:
                         outcome=outcome,
                         exit_code=exit_code,
                         removed=removed,
+                        docker_oom_flag=oom_flag,
+                        oom_kills=oom_kills,
                         duration_ns=time.perf_counter_ns() - started,
                     )
                     await finish(asyncio.to_thread(log.close))
@@ -203,6 +241,8 @@ class DockerSandbox:
                 stderr=stderr,
                 duration_ns=time.perf_counter_ns() - started,
                 dropped_events=log.dropped if log else 0,
+                docker_oom_flag=oom_flag,
+                oom_kills=oom_kills,
             )
 
     async def _remove(self, name: str) -> bool:
@@ -210,8 +250,9 @@ class DockerSandbox:
         return code == 0 or "No such container" in err
 
     async def _execute(
-        self, name: str, command: Sequence[str], stdin: bytes
-    ) -> tuple[Outcome, int, bytes, str]:
+        self, run_id: str, name: str, command: Sequence[str], stdin: bytes
+    ) -> tuple[Outcome, int, bytes, str, bool, int | None]:
+        nonce = run_id
         # Finish `create` even if cancelled, so that removal cannot race with creation.
         code, _, err = await finish(
             self._cli(
@@ -221,6 +262,12 @@ class DockerSandbox:
                 f"--label={LABEL}=1",
                 *container_flags(self.limits),
                 self.image,
+                "python",
+                "-I",
+                "-S",
+                "-c",
+                _GUARD_SOURCE,
+                nonce,
                 *command,
             )
         )
@@ -286,15 +333,17 @@ class DockerSandbox:
         if state.get("Error"):
             raise SandboxError(f"container did not start: {state['Error'][:500]}")
         exit_code = int(state["ExitCode"])
-        if overflow.is_set():
-            outcome = Outcome.OUTPUT_LIMIT
-        elif timed_out:
-            outcome = Outcome.TIMEOUT
-        elif state["OOMKilled"]:
-            outcome = Outcome.OUT_OF_MEMORY
-        else:
-            outcome = Outcome.OK if exit_code == 0 else Outcome.FAILED
-        return outcome, exit_code, bytes(output), errors.decode(errors="replace")
+        report_free, oom_kills = split_report(bytes(errors), nonce)
+        oom_flag = bool(state["OOMKilled"])
+        outcome = classify(
+            output_overflow=overflow.is_set(),
+            timed_out=timed_out,
+            oom_flag=oom_flag,
+            oom_kills=oom_kills,
+            exit_code=exit_code,
+        )
+        text = report_free.decode(errors="replace")
+        return outcome, exit_code, bytes(output), text, oom_flag, oom_kills
 
     async def remove_orphans(self) -> int:
         """Remove containers left by a dead parent. Do not call while runs are active."""
