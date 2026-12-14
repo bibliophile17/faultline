@@ -1,7 +1,25 @@
 """Budgeted context for a deterministic agent.
 
-Token counts are an estimate (UTF-8 bytes / 4, rounded up). They are not any model's
-tokenizer, and budgets here say nothing about a model's context window.
+Token counts are an estimate: the UTF-8 length of an entry's JSON, divided by four and
+rounded up. They are not any model's tokenizer, and budgets here say nothing about a
+model's context window.
+
+What may be compacted
+---------------------
+Critical state is kept per operation ID (see `Critical`): the step, the latest known
+execution state, the request IDs, the acknowledged version, and, until the operation is
+settled, the full operation needed to retry it. Compaction rules:
+
+* A NOTE (verbose observation) may be dropped at any time.
+* An operation that is COMMITTED or FAILED is settled. Its intent and outcome entries may
+  be merged into one RECORD that keeps the step, state, request IDs and version. The
+  operation payload may go, because a settled operation is never retried.
+* An operation that is pending (no outcome yet), INTERRUPTED, UNKNOWN, QUEUED or RUNNING is
+  unsettled. Its entries are never merged or dropped by a strategy that `preserves`.
+* A RECORD is never dropped by `PinnedState`. If records alone exceed the budget, the
+  manager raises `BudgetExceeded` instead of removing them.
+
+`Truncate` ignores these rules on purpose, as a control. The manager reports what it lost.
 """
 
 import hashlib
@@ -177,6 +195,7 @@ class Compaction(Model):
     entries_after: int
     notes_dropped: int
     summarised: tuple[str, ...]  # operation IDs merged into records
+    retained: tuple[str, ...]  # operation IDs whose critical state is unchanged
     lost: tuple[str, ...]  # operation IDs whose critical state is gone or changed
 
 
@@ -250,6 +269,7 @@ class ContextManager:
                 )
             ),
             lost=tuple(sorted(k for k, v in old.items() if new.get(k) != v)),
+            retained=tuple(sorted(k for k, v in old.items() if new.get(k) == v)),
         )
         if self._observer:
             self._observer(report)

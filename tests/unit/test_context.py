@@ -1,3 +1,6 @@
+import hashlib
+import json
+import math
 from pathlib import Path
 
 import pytest
@@ -19,6 +22,7 @@ from faultline.context.manager import (
     Truncate,
     cost,
     critical_state,
+    estimate_tokens,
 )
 from faultline.core.models import BumpVersion
 from faultline.runtime.states import ExecutionState as S
@@ -155,3 +159,89 @@ def test_save_load_round_trip_and_corruption(tmp_path: Path) -> None:
     path.write_bytes(path.read_bytes().replace(b'"s0"', b'"s9"'))
     with pytest.raises(ContextCorrupted):
         ContextManager.load(path, PinnedState())
+
+
+def test_estimator_is_bytes_over_four_rounded_up_and_counts_bytes_not_characters() -> None:
+    for text in ("", "x" * 7, "x" * 400, "é" * 100):
+        e = Entry(kind=Kind.NOTE, text=text)
+        raw = len(e.model_dump_json(exclude_defaults=True).encode())
+        assert estimate_tokens(e) == math.ceil(raw / 4)
+        assert estimate_tokens(e) == estimate_tokens(e.model_copy())
+    narrow, wide = note(100), Entry(kind=Kind.NOTE, text="é" * 100)
+    assert estimate_tokens(wide) > estimate_tokens(narrow)  # two bytes per character
+
+
+def test_critical_state_alone_over_budget_raises_and_changes_nothing() -> None:
+    entries = (intent(0), intent(1), intent(2))  # three pending operations: all critical
+    context = ContextManager(PLAN, cost(PLAN, entries), PinnedState(), entries=entries)
+    before = context.entries
+    with pytest.raises(BudgetExceeded):
+        context.append(intent(3))
+    assert context.entries == before and critical_state(before).keys() == {"s0", "s1", "s2"}
+
+
+def test_pinned_never_drops_records_even_when_that_is_the_only_option() -> None:
+    plan = make_plan(5)
+    records = tuple(
+        Entry(
+            kind=Kind.RECORD,
+            step=p.step,
+            operation_id=p.step,
+            state=S.COMMITTED,
+            request_ids=(f"r{i}",),
+            version=i,
+        )
+        for i, p in enumerate(plan[:4])
+    )
+    context = ContextManager(plan, cost(plan, records), PinnedState(), entries=records)
+    pending = Entry(kind=Kind.INTENT, step="s4", operation_id="s4", operation=plan[4].operation)
+    with pytest.raises(BudgetExceeded):
+        context.append(pending)  # nothing is droppable, so the manager refuses
+    assert context.entries == records
+    assert set(critical_state(context.entries)) == {"s0", "s1", "s2", "s3"}
+
+
+def test_compaction_report_names_retained_and_summarised_operations() -> None:
+    reports: list[Compaction] = []
+    entries = (intent(0), outcome(0, S.COMMITTED), intent(1))
+    context = ContextManager(PLAN, cost(PLAN, entries), PinnedState(), reports.append, entries)
+    context.append(intent(2))
+    assert reports[0].retained == ("s0", "s1", "s2") and reports[0].lost == ()
+    lossy: list[Compaction] = []
+    context = ContextManager(PLAN, cost(PLAN, (intent(0),)), Truncate(), lossy.append, (intent(0),))
+    context.append(intent(1))
+    assert lossy[0].lost == ("s0",) and "s0" not in lossy[0].retained
+
+
+def _write(path: Path, body: bytes) -> None:
+    path.write_bytes(hashlib.sha256(body).hexdigest().encode() + b"\n" + body)
+
+
+@pytest.mark.parametrize("damage", ["empty", "truncated", "bad_json", "wrong_schema", "bad_enum"])
+def test_every_kind_of_damaged_context_file_is_rejected(tmp_path: Path, damage: str) -> None:
+    path = tmp_path / "context.json"
+    context = ContextManager(PLAN, 10_000, PinnedState())
+    context.append(intent(0))
+    context.save(path)
+    good = path.read_bytes()
+    if damage == "empty":
+        path.write_bytes(b"")
+    elif damage == "truncated":
+        path.write_bytes(good[: len(good) // 2])
+    elif damage == "bad_json":
+        _write(path, b"{not json")  # checksum is valid; the content is not
+    elif damage == "wrong_schema":
+        _write(path, json.dumps({"plan": [], "budget": "many", "entries": []}).encode())
+    else:
+        _write(path, good.partition(b"\n")[2].replace(b'"intent"', b'"mystery"'))
+    with pytest.raises(ContextCorrupted):
+        ContextManager.load(path, PinnedState())
+
+
+def test_a_state_entry_without_an_operation_id_is_rejected_atomically() -> None:
+    context = ContextManager(PLAN, 10_000, PinnedState())
+    context.append(intent(0))
+    before = context.entries
+    with pytest.raises(ContextCorrupted):
+        context.append(Entry(kind=Kind.OUTCOME, state=S.COMMITTED))
+    assert context.entries == before
