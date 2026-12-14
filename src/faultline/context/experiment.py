@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from faultline.context.manager import (
     BudgetExceeded,
@@ -59,6 +60,8 @@ class EpisodeResult(Model):
     false_success: bool
     executions: int
     redundant_effects: int  # effects beyond one per plan step
+    reissued_ids: tuple[str, ...]  # operation IDs the agent minted for a step it had already run
+    budget_violations: int  # times required state could not fit; 0 or 1, the episode stops
     compactions: int
     lost_operations: int
     peak_tokens: int
@@ -97,6 +100,15 @@ def next_action(
     return Claim.SUCCESS
 
 
+def _reissued(snapshot: Snapshot) -> tuple[str, ...]:
+    """Operation IDs beyond the first for each step. Fencing is per ID, so these escape it."""
+    seen: dict[str, str] = {}
+    for r in snapshot.requests:
+        seen.setdefault(r.operation_id, r.operation_id.split(".")[0])
+    first = {step: step for step in seen.values()}
+    return tuple(sorted(oid for oid in seen if oid not in first))
+
+
 def _redundant(snapshot: Snapshot) -> int:
     """Effects minus distinct plan steps affected (IDs are `step` or `step.n`)."""
     owner = {r.delivery_id: r.operation_id.split(".")[0] for r in snapshot.requests}
@@ -126,13 +138,14 @@ def run_episode(
     def observe(report: Compaction) -> None:
         compactions.append(report)
         if log:
-            data = report.model_dump(exclude={"summarised", "lost"})
+            data = report.model_dump(exclude={"summarised", "lost", "retained"})
             log.record(
                 EventKind.CONTEXT_COMPACTED,
                 episode_id,
                 "-",
                 summarised=",".join(report.summarised),
                 lost=",".join(report.lost),
+                retained=",".join(report.retained),
                 **data,
             )
 
@@ -209,12 +222,74 @@ def run_episode(
         false_success=episode.false_success,
         executions=executions,
         redundant_effects=_redundant(snapshot),
+        reissued_ids=_reissued(snapshot),
+        budget_violations=int(end is End.BUDGET),
         compactions=len(compactions),
         lost_operations=len({oid for c in compactions for oid in c.lost}),
         peak_tokens=peak,
         interruptions=interruptions,
     )
     if log:
-        log.record(EventKind.CONTEXT_EPISODE, episode_id, "-", **result_row.model_dump())
+        row = result_row.model_dump()
+        row["reissued_ids"] = ",".join(result_row.reissued_ids)
+        log.record(EventKind.CONTEXT_EPISODE, episode_id, "-", **row)
         log.close()
     return result_row
+
+
+Arm = tuple[Strategy, int]
+
+
+def run_paired(
+    arms: tuple[Arm, ...],
+    *,
+    steps: int = 6,
+    faults: Mapping[str, Fault] | None = None,
+    note_size: int = 400,
+    trace: Path | None = None,
+) -> tuple[EpisodeResult, ...]:
+    """Identical plan, fault schedule and note sizes; only the strategy and budget differ."""
+    results: list[EpisodeResult] = []
+    for strategy, budget in arms:
+        with TemporaryDirectory() as directory:
+            results.append(
+                run_episode(
+                    Path(directory),
+                    strategy,
+                    budget,
+                    steps=steps,
+                    faults=faults,
+                    note_size=note_size,
+                    trace=trace,
+                )
+            )
+    return tuple(results)
+
+
+class FencingControl(Model):
+    """The same committed operation run again under its own ID, then under a new one."""
+
+    effects_after_same_id: int
+    effects_after_new_id: int
+    verdict: Outcome
+    reissued_ids: tuple[str, ...]
+
+
+def fencing_control(directory: Path) -> FencingControl:
+    """Per-operation-ID fencing stops a retry of `s0` but cannot stop `s0.2`."""
+    plan = make_plan(1)
+    spec = spec_for(plan)
+    env = Environment.create(directory / "env.db", spec.initial)
+    supervisor = Supervisor(env.path)
+    item = plan[0]
+    supervisor.run("s0", item.operation)
+    supervisor.run("s0", item.operation)  # same ID: recovery observes the commit, adds nothing
+    same = len(read_snapshot(env.path).effects)
+    supervisor.run("s0.2", item.operation)  # new ID: a different operation as far as fencing goes
+    snapshot = read_snapshot(env.path)
+    return FencingControl(
+        effects_after_same_id=same,
+        effects_after_new_id=len(snapshot.effects),
+        verdict=verify(spec, snapshot).outcome,
+        reissued_ids=_reissued(snapshot),
+    )

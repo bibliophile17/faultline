@@ -28,34 +28,83 @@ benchmarks, token cost.
 
 ## Context compaction (Phase 5)
 
-A deterministic agent decides only from a budgeted context, so information lost in
-compaction changes what it does. Token counts are bytes / 4, **not a model tokenizer**.
+A deterministic scripted agent decides only from a budgeted context, so information lost
+in compaction changes what it does. No language model or paid API is involved.
+
+**Token estimate.** `estimate_tokens` is the UTF-8 length of an entry's JSON divided by four,
+rounded up. It is deterministic and cheap, and it is **not any model's tokenizer**: budgets
+here say nothing about a real context window. Multi-byte text counts more than ASCII.
+
+**Design.** `ContextManager(plan, budget, strategy)` holds the plan and an append-only list
+of entries (`intent`, `outcome`, `record`, `note`). Each `append` is atomic. If the result is
+over budget the strategy compacts it, the manager compares critical state before and after,
+reports the change to an observer, and enforces the budget. The context is saved after every
+step with a checksum, so a restarted agent reloads exactly what it had.
+
+Critical state, kept per operation ID: step, latest known state, request IDs, acknowledged
+version, and, until the operation is settled, the operation needed to retry it.
+
+| Item | May be compacted? |
+| --- | --- |
+| Notes (verbose observations) | Dropped freely |
+| Committed or failed operation | Intent and outcome merge into one record; payload may go. Step, state, request IDs, version stay |
+| Pending, queued, running, interrupted or unknown operation | Never merged or dropped by a preserving strategy |
+| Records | Never dropped by `pinned` |
+
+If critical state alone exceeds the budget the manager raises `BudgetExceeded` and leaves the
+context unchanged. A strategy that promises preservation but changes critical state raises
+`InvariantViolation`. Damaged saved context raises `ContextCorrupted`.
 
 | Strategy | Behaviour when over budget |
 | --- | --- |
 | `full` | Raises `BudgetExceeded`; drops nothing |
-| `pinned` | Drops old notes, then merges committed and failed operations into records. Pending, unknown and interrupted operations stay verbatim |
-| `truncate` | Deliberately lossy control: keeps the newest entries |
+| `pinned` | Drops old notes, then merges settled operations into records |
+| `truncate` | Deliberately lossy control: keeps only the newest entries that fit |
 
-Results from the test task (6 steps, one project):
+**Experiment.** `run_paired` runs the same six-step plan (alternating non-idempotent changelog
+appends and version bumps), the same fault schedule and the same note sizes under each arm.
+The strategy and budget are the only differences. Faults are `lose_response` (the effect
+lands, the agent restarts from its saved context), `crash_after_commit` and
+`crash_before_commit`. Each episode ends with the independent verifier. Recorded per episode:
+claim, verdict, false success, redundant effects, reissued operation IDs, lost operations,
+compactions, peak tokens, budget violations. Compaction and episode events go to the existing
+`EventLog` (`context_compacted`, `context_episode`) with tokens before and after, budget,
+summarised, retained and lost operation IDs.
 
-- `pinned` at budget 650 matched unlimited full history on verdict, claim and execution
-  count in all five tested fault schedules.
-- `truncate` at 650 duplicated effects and hit the turn limit. The verifier failed it.
-- With a lost response at `s1`, `truncate` in a narrow budget window (near 1040) claimed
-  success over a wrong state. The window depends on this task and the size estimate.
-- Budgets of 100 to 250 stopped `pinned` with `BudgetExceeded`, without duplicates.
+**Results** (`python examples\phase5_context_demo.py`, Linux, Python 3.12, fault `s1`
+lose_response, budget 1040):
 
-Operation-ID fencing does not protect an agent that forgets an ID and mints a new one.
+| Strategy | Budget | Claim | Verdict | Redundant | Lost | Peak | Reissued |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| full | 1,000,000 | success | pass | 0 | 0 | 1079 | none |
+| pinned | 1040 | success | pass | 0 | 0 | 972 | none |
+| truncate | 1040 | success | **fail** | 1 | 1 | 1039 | `s0.2` |
+| full | 1040 | failure (budget) | pass | 0 | 0 | 972 | none |
 
-These results cover a scripted agent on one synthetic task. They say nothing about how
-a language model behaves under compaction. Records of settled operations are never
-dropped, so context still grows with task length and a long task will exceed any budget.
-The checksum on saved context detects accidental corruption, not deliberate tampering.
+The `truncate` arm is a silent failure: `s0` had committed, compaction dropped it, the agent
+reissued it as `s0.2`, the effect is non-idempotent, and the agent then claimed success. The
+verifier reports the duplicate. The last row stopped with `BudgetExceeded` and claimed failure
+although the environment was correct, so budget errors can also mislead a claim.
 
-```powershell
-python examples\phase5_context_demo.py
-```
+Fencing control: a committed operation run again as `s0` leaves 1 effect; run as `s0.2` leaves
+2 and the verifier fails it. Fencing is per operation ID and cannot see an invented ID.
+
+Budget sweep with the same schedule (`SILENT` = claimed success, verifier FAIL):
+
+| Strategy | 300 | 500 | 700 | 900 | 1040 | 1200 |
+| --- | --- | --- | --- | --- | --- | --- |
+| full | budget | budget | budget | budget | budget | pass |
+| pinned | pass | pass | pass | pass | pass | pass |
+| truncate | fail | fail | fail | fail | SILENT | pass |
+
+Without faults, `truncate` at budgets 560 to 1000 never saw its own commits and reissued
+steps until the 24-turn limit (18 to 20 redundant effects); at 1040 and above it passed.
+
+**Limitations.** One synthetic task and a scripted agent: this says nothing about how a language
+model behaves under compaction. The silent-failure window (about 1040 here) depends on the
+task, the note size and the estimator. Records of settled operations are never dropped, so
+context still grows with task length and a long task will exceed any budget. The checksum
+detects accidental corruption, not tampering. Windows has not been verified.
 
 ## Sandbox (Phase 4)
 
