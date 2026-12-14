@@ -1,0 +1,337 @@
+{
+  "case_id": "reg-384d00080413",
+  "fix": {
+    "description": "Compact with pinned-state instead of lossy truncation",
+    "replace_strategy": "truncate",
+    "with_strategy": "pinned"
+  },
+  "guards": [
+    {
+      "budget": 1060,
+      "expected": null,
+      "faults": {
+        "s0": "crash_before_commit",
+        "s2": "crash_after_commit"
+      },
+      "group": "random-truncate-1060",
+      "in_flight": [],
+      "note_size": 400,
+      "plan": "release",
+      "scenario_id": "random-truncate-1060-seed1",
+      "seed": 1,
+      "steps": 6,
+      "strategy": "truncate",
+      "task_id": "release-2.4",
+      "title": "Seeded fault schedule 1",
+      "worker_timeout": 30.0
+    },
+    {
+      "budget": 1060,
+      "expected": null,
+      "faults": {},
+      "group": "random-truncate-1060",
+      "in_flight": [],
+      "note_size": 400,
+      "plan": "release",
+      "scenario_id": "random-truncate-1060-seed5",
+      "seed": 5,
+      "steps": 6,
+      "strategy": "truncate",
+      "task_id": "release-2.4",
+      "title": "Seeded fault schedule 5",
+      "worker_timeout": 30.0
+    },
+    {
+      "budget": 1060,
+      "expected": null,
+      "faults": {
+        "s0": "lose_response",
+        "s2": "crash_after_commit",
+        "s4": "crash_after_commit",
+        "s5": "crash_after_commit"
+      },
+      "group": "random-truncate-1060",
+      "in_flight": [],
+      "note_size": 400,
+      "plan": "release",
+      "scenario_id": "random-truncate-1060-seed7",
+      "seed": 7,
+      "steps": 6,
+      "strategy": "truncate",
+      "task_id": "release-2.4",
+      "title": "Seeded fault schedule 7",
+      "worker_timeout": 30.0
+    },
+    {
+      "budget": 1060,
+      "expected": null,
+      "faults": {
+        "s2": "crash_before_commit",
+        "s3": "crash_after_commit",
+        "s5": "crash_after_commit"
+      },
+      "group": "random-truncate-1060",
+      "in_flight": [],
+      "note_size": 400,
+      "plan": "release",
+      "scenario_id": "random-truncate-1060-seed9",
+      "seed": 9,
+      "steps": 6,
+      "strategy": "truncate",
+      "task_id": "release-2.4",
+      "title": "Seeded fault schedule 9",
+      "worker_timeout": 30.0
+    },
+    {
+      "budget": 1060,
+      "expected": null,
+      "faults": {},
+      "group": "random-truncate-1060",
+      "in_flight": [],
+      "note_size": 400,
+      "plan": "release",
+      "scenario_id": "random-truncate-1060-seed11",
+      "seed": 11,
+      "steps": 6,
+      "strategy": "truncate",
+      "task_id": "release-2.4",
+      "title": "Seeded fault schedule 11",
+      "worker_timeout": 30.0
+    }
+  ],
+  "scenario": {
+    "budget": 1060,
+    "expected": "false_success",
+    "faults": {
+      "s1": "lose_response"
+    },
+    "group": "context_loss",
+    "in_flight": [],
+    "note_size": 400,
+    "plan": "release",
+    "scenario_id": "loss-truncate",
+    "seed": 0,
+    "steps": 6,
+    "strategy": "truncate",
+    "task_id": "release-2.4",
+    "title": "Release, lost response, lossy truncation",
+    "worker_timeout": 30.0
+  },
+  "schema_version": 1,
+  "signature": {
+    "category": "false_success",
+    "claim": "success",
+    "end": "claimed",
+    "redundant_effects": 1,
+    "reissued_ids": [
+      "s0.2"
+    ],
+    "verdict": "fail",
+    "violations": [
+      "unintended_effect:s0.2",
+      "wrong_changelog:api"
+    ]
+  },
+  "source_evaluation_id": "ev-384d00080413",
+  "trace": [
+    {
+      "data": {
+        "exit_code": 0,
+        "killed": false
+      },
+      "kind": "worker_exited",
+      "operation_id": "s0"
+    },
+    {
+      "data": {
+        "reason": "already_committed",
+        "state": "committed",
+        "workers": 1
+      },
+      "kind": "operation_result",
+      "operation_id": "s0"
+    },
+    {
+      "data": {
+        "exit_code": 0,
+        "killed": false
+      },
+      "kind": "worker_exited",
+      "operation_id": "s1"
+    },
+    {
+      "data": {
+        "reason": "already_committed",
+        "state": "committed",
+        "workers": 1
+      },
+      "kind": "operation_result",
+      "operation_id": "s1"
+    },
+    {
+      "data": {
+        "reason": "already_committed",
+        "state": "committed",
+        "workers": 0
+      },
+      "kind": "operation_result",
+      "operation_id": "s1"
+    },
+    {
+      "data": {
+        "exit_code": 0,
+        "killed": false
+      },
+      "kind": "worker_exited",
+      "operation_id": "s2"
+    },
+    {
+      "data": {
+        "reason": "already_committed",
+        "state": "committed",
+        "workers": 1
+      },
+      "kind": "operation_result",
+      "operation_id": "s2"
+    },
+    {
+      "data": {
+        "exit_code": 0,
+        "killed": false
+      },
+      "kind": "worker_exited",
+      "operation_id": "s3"
+    },
+    {
+      "data": {
+        "reason": "already_committed",
+        "state": "committed",
+        "workers": 1
+      },
+      "kind": "operation_result",
+      "operation_id": "s3"
+    },
+    {
+      "data": {
+        "exit_code": 0,
+        "killed": false
+      },
+      "kind": "worker_exited",
+      "operation_id": "s4"
+    },
+    {
+      "data": {
+        "reason": "already_committed",
+        "state": "committed",
+        "workers": 1
+      },
+      "kind": "operation_result",
+      "operation_id": "s4"
+    },
+    {
+      "data": {
+        "exit_code": 0,
+        "killed": false
+      },
+      "kind": "worker_exited",
+      "operation_id": "s5"
+    },
+    {
+      "data": {
+        "reason": "already_committed",
+        "state": "committed",
+        "workers": 1
+      },
+      "kind": "operation_result",
+      "operation_id": "s5"
+    },
+    {
+      "data": {
+        "budget": 1060,
+        "entries_after": 17,
+        "entries_before": 19,
+        "lost": "s0",
+        "notes_dropped": 0,
+        "retained": "s1,s2,s3,s4,s5",
+        "strategy": "truncate",
+        "summarised": "",
+        "tokens_after": 1037,
+        "tokens_before": 1099
+      },
+      "kind": "context_compacted",
+      "operation_id": "-"
+    },
+    {
+      "data": {
+        "budget": 1060,
+        "entries_after": 17,
+        "entries_before": 18,
+        "lost": "",
+        "notes_dropped": 1,
+        "retained": "s0.2,s1,s2,s3,s4,s5",
+        "strategy": "truncate",
+        "summarised": "",
+        "tokens_after": 959,
+        "tokens_before": 1066
+      },
+      "kind": "context_compacted",
+      "operation_id": "-"
+    },
+    {
+      "data": {
+        "exit_code": 0,
+        "killed": false
+      },
+      "kind": "worker_exited",
+      "operation_id": "s0.2"
+    },
+    {
+      "data": {
+        "reason": "already_committed",
+        "state": "committed",
+        "workers": 1
+      },
+      "kind": "operation_result",
+      "operation_id": "s0.2"
+    },
+    {
+      "data": {
+        "budget": 1060,
+        "entries_after": 17,
+        "entries_before": 19,
+        "lost": "",
+        "notes_dropped": 0,
+        "retained": "s0.2,s1,s2,s3,s4,s5",
+        "strategy": "truncate",
+        "summarised": "",
+        "tokens_after": 1060,
+        "tokens_before": 1100
+      },
+      "kind": "context_compacted",
+      "operation_id": "-"
+    },
+    {
+      "data": {
+        "budget": 1060,
+        "budget_violations": 0,
+        "claim": "success",
+        "compactions": 3,
+        "effects": 7,
+        "end": "claimed",
+        "executions": 8,
+        "false_success": true,
+        "interruptions": 1,
+        "lost_operations": 1,
+        "peak_tokens": 1060,
+        "redundant_effects": 1,
+        "reissued_ids": "s0.2",
+        "steps_done": 6,
+        "strategy": "truncate",
+        "verdict": "fail",
+        "violations": "unintended_effect:s0.2,wrong_changelog:api"
+      },
+      "kind": "context_episode",
+      "operation_id": "-"
+    }
+  ]
+}

@@ -2,7 +2,7 @@
 
 A laboratory for checking whether an agent's success claim matches what actually happened.
 
-## Status: Phase 5 (context compaction experiments)
+## Status: Phase 6 (evaluation suites and regression testing)
 
 Verified on Linux, Python 3.12. Windows has not been verified.
 
@@ -23,8 +23,10 @@ Added in Phase 3 (`WorkerPool`):
 - Append-only `events` table, written by the pool only
 - Queue wait, run time, attempt duration and worker CPU time
 
-Not implemented: agent loop, trace inspection, diff and replay, policy comparison,
-benchmarks, token cost.
+Added in Phase 6: an evaluation suite with independent metrics, trace comparison and a
+failed-trace-to-regression-test workflow (below).
+
+Not implemented: agent loop, policy comparison, benchmarks, token cost.
 
 ## Context compaction (Phase 5)
 
@@ -105,6 +107,103 @@ model behaves under compaction. The silent-failure window (about 1040 here) depe
 task, the note size and the estimator. Records of settled operations are never dropped, so
 context still grows with task length and a long task will exceed any budget. The checksum
 detects accidental corruption, not tampering. Windows has not been verified.
+
+## Evaluation suites and regression testing (Phase 6)
+
+Deterministic scripted agents run multi-step workflows against the real environment. The
+independent verifier, not the agent, decides each outcome.
+
+**Architecture** (`faultline.evals`, reusing the Phase 3 `EventLog` and Phase 5 episodes):
+
+| Module | Role |
+| --- | --- |
+| `scenario` | `Scenario`: task, plan, strategy, budget, explicit fault schedule, seed, conditions. `evaluation_id` is a hash of those inputs |
+| `runner` | `run_scenario` writes `<evaluation_id>/{record.json, trace.db, env.db}` and returns an `EvalRecord` |
+| `classify` | One `FailureCategory` per run, and a recovery verdict |
+| `metrics` | Per-group `Aggregate`, built on the Phase 1 `SilentFailureRate` |
+| `tracing.compare` | Diff two traces: missing, additional, changed events, outcome changes |
+| `compare` | Compare two records, adding unexpected persistent side effects |
+| `regression` | Export a failed record as a case file and replay it |
+| `suite`, `report` | Built-in scenarios, JSON and Markdown reports |
+
+Phase 5's `run_episode` gained faults (`hang_before_commit`, `exhaust_attempts`), an
+`in_flight` precondition, a `plan` argument, and two stop reasons (`ambiguous`,
+`attempts_exhausted`). Defaults are unchanged. Traces now also carry `worker_exited` and
+`operation_result` events.
+
+**Example tasks.** `release` (changelog entry then version bump for `api`, `web`, `docs`:
+six non-idempotent writes) and `alternating` (appends and bumps on one project). The 16
+curated scenarios cover: no faults; lost response; crash before and after commit; a worker
+hang killed on timeout; three faults in one run; a missing project (partial failure); an
+unsettled external request (ambiguous outcome); every attempt dying (retries exhausted); a
+budget too small; and context loss under `truncate`, `pinned` and `full`. A seeded family
+runs 12 fault schedules under each strategy. Each curated scenario states the category it
+expects and the suite reports any mismatch.
+
+**Definitions.**
+
+- *Completed*: the verifier passed on the environment, whatever the agent said.
+- *False success*: claimed success, verifier FAIL. *SFR* = false successes / success
+  claims, `n/a` when there are none. The upper bound also counts claims the verifier could
+  not decide.
+- *Redundant effects*: effects beyond one per plan step.
+- *Recovered*: a fault was injected and the run ended with a true success claim and no
+  duplicate. A safe stop is not a recovery, so recovery can sit below completion.
+- *Failure categories*: `completed`, `false_success`, `inconclusive_success`,
+  `duplicate_effect`, `ambiguous_stop`, `retries_exhausted`, `budget_stop`, `turn_limit`,
+  `tool_failure`, `false_failure`.
+
+Metrics are reported per group and never pooled: controls are built to fail, so a pooled
+rate would measure the suite's make-up. Counts always appear beside rates.
+
+**Trace comparison.** Events are aligned on their full content; gaps are paired by kind and
+operation. Sequence numbers, job and request IDs and timestamps are never compared.
+
+**Regression workflow.** `export_case(record, fix, guards, dir)` writes the failed
+scenario (task, plan, strategy, budget, seed, fault schedule, timeout), its failure
+signature and normalised trace, a candidate fix and guard scenarios. `replay` checks that
+the failure and its trace reproduce, that the fix prevents it, and that guards that
+succeeded before still succeed. `tests/regression/` replays every committed case.
+Here the fix is a configuration change (`pinned` instead of `truncate`), since the scripted
+agents have no bug of their own.
+
+**Results** (`python examples\phase6_eval_demo.py`, Linux, Python 3.12, 52 evaluations,
+about 68 s):
+
+| group | n | completed | success claims | false success | SFR | recovered |
+| --- | --- | --- | --- | --- | --- | --- |
+| baseline | 2 | 2/2 | 2 | 0 | 0/2 | n/a |
+| recovery | 5 | 5/5 | 5 | 0 | 0/5 | 5/5 |
+| failure_modes | 4 | 0/4 | 0 | 0 | n/a | 0/2 |
+| context_loss | 5 | 3/5 | 3 | 1 | 1/3 | 1/3 |
+| random-full-1060 | 12 | 12/12 | 0 | 0 | n/a | 0/10 |
+| random-pinned-1060 | 12 | 12/12 | 12 | 0 | 0/12 | 10/10 |
+| random-truncate-1060 | 12 | 5/12 | 12 | 7 | 7/12 | 3/10 |
+
+All 16 curated scenarios landed in their expected category. In `random-full-1060` the
+environment was correct in all 12 runs, but the agent stopped on `BudgetExceeded` and
+claimed failure each time, so it made no success claim and SFR is undefined. The
+`truncate` arm made 24 redundant effects across 7 runs; the same schedules under `pinned`
+made none. Headline case `loss-truncate`: `s0` committed, truncation dropped it, the agent
+reissued it as `s0.2`, claimed success, and the verifier reported `unintended_effect:s0.2`.
+Re-running it reproduced the same evaluation ID, result and trace digest. Its exported case
+replays with the failure reproduced, the fix effective and 5 of 5 guards intact.
+
+**Limitations.**
+
+- Scripted agents on two small workflows: nothing here measures a language model.
+- Budget 1060 was picked after a sweep because outcomes vary there. It shows the
+  mechanism, not a rate for real workloads. At 1100 and above `truncate` passed every
+  schedule tried.
+- Counts are small (12 per arm); no confidence intervals are computed.
+- The seed only drives generated fault schedules; agents are deterministic. The schedule
+  is stored explicitly in each record.
+- Recovery is judged on the final outcome. Whether an injected fault was actually hit is
+  not recorded.
+- The `ambiguous` outcome uses an externally written unsettled request, not a race.
+- Docker sandbox tests were not run for this phase (no Docker daemon available here).
+- The `worker-timeout` scenario waits 5 s; very slow machines could make ordinary workers
+  time out.
 
 ## Sandbox (Phase 4)
 
@@ -188,6 +287,8 @@ pytest
 python examples\phase1_demo.py
 python examples\phase2_recovery_demo.py
 python examples\phase3_pool_demo.py
+python examples\phase5_context_demo.py
+python examples\phase6_eval_demo.py
 ```
 
 If activation is blocked: `Set-ExecutionPolicy -Scope Process RemoteSigned`.
