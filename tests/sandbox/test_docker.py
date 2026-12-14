@@ -248,3 +248,14 @@ def test_trace_records_configuration_and_outcome(tmp_path: Path) -> None:
     assert str(start.data["image_id"]).startswith("sha256:")
     assert "--network=none" in str(start.data["flags"])
     assert (end.data["outcome"], end.data["exit_code"], end.data["removed"]) == ("ok", 0, True)
+
+
+def test_context_experiment_runs_inside_the_sandbox() -> None:
+    result = python(
+        "from pathlib import Path\n"
+        "from faultline.context.experiment import Fault, run_episode\n"
+        "from faultline.context.manager import PinnedState\n"
+        "r = run_episode(Path('/work'), PinnedState(), 650, faults={'s1': Fault.LOSE_RESPONSE})\n"
+        "print(r.verdict, r.redundant_effects)"
+    )
+    assert result.stdout.split() == [b"pass", b"0"], result.stderr

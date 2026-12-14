@@ -41,6 +41,8 @@ class EventKind(StrEnum):
     JOB_FINISHED = "job_finished"
     SANDBOX_STARTED = "sandbox_started"
     SANDBOX_FINISHED = "sandbox_finished"
+    CONTEXT_COMPACTED = "context_compacted"
+    CONTEXT_EPISODE = "context_episode"
 
 
 class Event(Model):

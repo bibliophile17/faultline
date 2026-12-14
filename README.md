@@ -2,7 +2,7 @@
 
 A laboratory for checking whether an agent's success claim matches what actually happened.
 
-## Status: Phase 4 (Docker sandboxes)
+## Status: Phase 5 (context compaction experiments)
 
 Verified on Linux, Python 3.12. Windows has not been verified.
 
@@ -25,6 +25,37 @@ Added in Phase 3 (`WorkerPool`):
 
 Not implemented: agent loop, trace inspection, diff and replay, policy comparison,
 benchmarks, token cost.
+
+## Context compaction (Phase 5)
+
+A deterministic agent decides only from a budgeted context, so information lost in
+compaction changes what it does. Token counts are bytes / 4, **not a model tokenizer**.
+
+| Strategy | Behaviour when over budget |
+| --- | --- |
+| `full` | Raises `BudgetExceeded`; drops nothing |
+| `pinned` | Drops old notes, then merges committed and failed operations into records. Pending, unknown and interrupted operations stay verbatim |
+| `truncate` | Deliberately lossy control: keeps the newest entries |
+
+Results from the test task (6 steps, one project):
+
+- `pinned` at budget 650 matched unlimited full history on verdict, claim and execution
+  count in all five tested fault schedules.
+- `truncate` at 650 duplicated effects and hit the turn limit. The verifier failed it.
+- With a lost response at `s1`, `truncate` in a narrow budget window (near 1040) claimed
+  success over a wrong state. The window depends on this task and the size estimate.
+- Budgets of 100 to 250 stopped `pinned` with `BudgetExceeded`, without duplicates.
+
+Operation-ID fencing does not protect an agent that forgets an ID and mints a new one.
+
+These results cover a scripted agent on one synthetic task. They say nothing about how
+a language model behaves under compaction. Records of settled operations are never
+dropped, so context still grows with task length and a long task will exceed any budget.
+The checksum on saved context detects accidental corruption, not deliberate tampering.
+
+```powershell
+python examples\phase5_context_demo.py
+```
 
 ## Sandbox (Phase 4)
 
