@@ -21,34 +21,44 @@ from faultline.core.models import (
     BumpVersion,
     Claim,
     Episode,
+    Finding,
     IntendedOperation,
     Model,
     Operation,
     Outcome,
     ProjectState,
+    RequestStatus,
     Snapshot,
     TaskSpec,
+    Violation,
     new_id,
 )
-from faultline.environment.store import Environment
-from faultline.faults.process import Point, ProcessFault
+from faultline.environment.executions import Action
+from faultline.environment.store import Environment, transaction
+from faultline.faults.process import Mode, Point, ProcessFault
 from faultline.runtime.states import ExecutionState
 from faultline.runtime.supervisor import Supervisor
 from faultline.tracing.events import EventKind, EventLog
 from faultline.verification.snapshot import read_snapshot
 from faultline.verification.verifier import verify
 
+_MAX_ATTEMPTS = 3  # the supervisor default; EXHAUST_ATTEMPTS relies on it
+
 
 class Fault(StrEnum):
     LOSE_RESPONSE = "lose_response"  # effect happens; the agent stops before recording it
     CRASH_AFTER_COMMIT = "crash_after_commit"  # worker dies; the supervisor recovers
     CRASH_BEFORE_COMMIT = "crash_before_commit"
+    HANG_BEFORE_COMMIT = "hang_before_commit"  # worker stalls; the supervisor kills it on timeout
+    EXHAUST_ATTEMPTS = "exhaust_attempts"  # every permitted attempt dies before it commits
 
 
 class End(StrEnum):
     CLAIMED = "claimed"
     BUDGET = "budget_exceeded"
     TURNS = "turn_limit"
+    AMBIGUOUS = "ambiguous"  # outcome cannot be established, so the agent stops, not retries
+    EXHAUSTED = "attempts_exhausted"  # the supervisor will not start another attempt
 
 
 class EpisodeResult(Model):
@@ -66,6 +76,9 @@ class EpisodeResult(Model):
     lost_operations: int
     peak_tokens: int
     interruptions: int
+    effects: int = 0  # rows in the environment's effect ledger
+    steps_done: int = 0  # plan steps with at least one effect
+    violations: tuple[str, ...] = ()  # verifier findings as "violation:subject", sorted
 
 
 def make_plan(steps: int) -> tuple[PlanStep, ...]:
@@ -77,10 +90,13 @@ def make_plan(steps: int) -> tuple[PlanStep, ...]:
     return tuple(PlanStep(step=f"s{i}", operation=op) for i, op in enumerate(operations))
 
 
-def spec_for(plan: tuple[PlanStep, ...]) -> TaskSpec:
+def spec_for(plan: tuple[PlanStep, ...], absent: frozenset[str] = frozenset()) -> TaskSpec:
+    """Oracle for a plan. `absent` projects are named by the plan but missing from the
+    environment, so the tool rejects their operations and the oracle cannot be satisfied."""
+    projects = {p.operation.project for p in plan} - absent
     return TaskSpec(
         task_id="context",
-        initial={"app": ProjectState(version=0)},
+        initial={name: ProjectState(version=0) for name in sorted(projects)},
         intended=tuple(IntendedOperation(operation_id=p.step, operation=p.operation) for p in plan),
     )
 
@@ -115,6 +131,34 @@ def _redundant(snapshot: Snapshot) -> int:
     return len(snapshot.effects) - len({owner[e.delivery_id] for e in snapshot.effects})
 
 
+def _steps_done(snapshot: Snapshot) -> int:
+    owner = {r.delivery_id: r.operation_id.split(".")[0] for r in snapshot.requests}
+    return len({owner[e.delivery_id] for e in snapshot.effects})
+
+
+def _violations(findings: tuple[Finding, ...]) -> tuple[str, ...]:
+    """Stable labels. An unsettled request is named by a random ID, so its subject is dropped."""
+    return tuple(
+        sorted(
+            f"{f.violation}:{'-' if f.violation is Violation.UNSETTLED_REQUEST else f.subject}"
+            for f in findings
+        )
+    )
+
+
+def worker_faults(fault: Fault | None) -> list[ProcessFault]:
+    """Faults for the workers of one supervisor call, in launch order."""
+    if fault is Fault.CRASH_AFTER_COMMIT:
+        return [ProcessFault(point=Point.AFTER_COMMIT)]
+    if fault is Fault.CRASH_BEFORE_COMMIT:
+        return [ProcessFault(point=Point.BEFORE_COMMIT)]
+    if fault is Fault.HANG_BEFORE_COMMIT:
+        return [ProcessFault(point=Point.BEFORE_COMMIT, mode=Mode.HANG)]
+    if fault is Fault.EXHAUST_ATTEMPTS:
+        return [ProcessFault(point=Point.BEFORE_COMMIT)] * _MAX_ATTEMPTS
+    return []  # LOSE_RESPONSE acts on the agent, not on a worker
+
+
 def run_episode(
     directory: Path,
     strategy: Strategy,
@@ -124,13 +168,28 @@ def run_episode(
     faults: Mapping[str, Fault] | None = None,
     note_size: int = 400,
     trace: Path | None = None,
+    plan: tuple[PlanStep, ...] | None = None,
+    absent: frozenset[str] = frozenset(),
+    in_flight: tuple[str, ...] = (),
+    worker_timeout: float = 30.0,
 ) -> EpisodeResult:
-    plan = make_plan(steps)
-    spec = spec_for(plan)
+    """`plan` replaces the default alternating plan. `in_flight` names steps that already have
+    an unsettled request written outside the supervisor's protocol (an ambiguous outcome)."""
+    plan = plan if plan is not None else make_plan(steps)
+    steps = len(plan)
+    spec = spec_for(plan, absent)
     remaining = dict(faults or {})
     env = Environment.create(directory / "env.db", spec.initial)
     saved = directory / "context.json"
-    supervisor = Supervisor(env.path)
+    supervisor = Supervisor(env.path, timeout=worker_timeout, max_attempts=_MAX_ATTEMPTS)
+    for step in in_flight:
+        operation = next(p.operation for p in plan if p.step == step)
+        with transaction(env.path) as db:
+            db.execute(
+                "INSERT INTO requests (operation_id, request_id, operation, status) "
+                "VALUES (?, ?, ?, ?)",
+                (step, f"external-{step}", operation.model_dump_json(), RequestStatus.RECEIVED),
+            )
     log = EventLog(trace) if trace else None
     episode_id = new_id()
     compactions: list[Compaction] = []
@@ -182,14 +241,32 @@ def run_episode(
                 )
             )
             fault = remaining.pop(item.step, None)
-            point = {
-                Fault.CRASH_AFTER_COMMIT: Point.AFTER_COMMIT,
-                Fault.CRASH_BEFORE_COMMIT: Point.BEFORE_COMMIT,
-            }.get(fault) if fault else None  # fmt: skip
-            result = supervisor.run(
-                operation_id, item.operation, [ProcessFault(point=point)] if point else []
-            )
+            result = supervisor.run(operation_id, item.operation, worker_faults(fault))
             executions += 1
+            if log:
+                for w in result.workers:
+                    log.record(  # a killed worker's exit code differs by OS, so it is omitted
+                        EventKind.WORKER_EXITED,
+                        episode_id,
+                        operation_id,
+                        w.request_id,
+                        exit_code=None if w.killed else w.exit_code,
+                        killed=w.killed,
+                    )
+                log.record(
+                    EventKind.OPERATION_RESULT,
+                    episode_id,
+                    operation_id,
+                    state=result.state,
+                    reason=result.reason,
+                    workers=len(result.workers),
+                )
+            if result.state is ExecutionState.UNKNOWN:  # never retry what cannot be observed
+                claim, end = Claim.FAILURE, End.AMBIGUOUS
+                break
+            if result.reason is Action.EXHAUSTED:
+                claim, end = Claim.FAILURE, End.EXHAUSTED
+                break
             if fault is Fault.LOSE_RESPONSE:
                 interruptions += 1
                 context = ContextManager.load(saved, strategy, observe)  # restart from disk
@@ -212,7 +289,8 @@ def run_episode(
         claim, end = Claim.FAILURE, End.BUDGET
 
     snapshot = read_snapshot(env.path)
-    episode = Episode(report=AgentReport(claim=claim), verdict=verify(spec, snapshot))
+    verdict = verify(spec, snapshot)
+    episode = Episode(report=AgentReport(claim=claim), verdict=verdict)
     result_row = EpisodeResult(
         strategy=strategy.name,
         budget=budget,
@@ -228,10 +306,14 @@ def run_episode(
         lost_operations=len({oid for c in compactions for oid in c.lost}),
         peak_tokens=peak,
         interruptions=interruptions,
+        effects=len(snapshot.effects),
+        steps_done=_steps_done(snapshot),
+        violations=_violations(verdict.findings),
     )
     if log:
         row = result_row.model_dump()
         row["reissued_ids"] = ",".join(result_row.reissued_ids)
+        row["violations"] = ",".join(result_row.violations)
         log.record(EventKind.CONTEXT_EPISODE, episode_id, "-", **row)
         log.close()
     return result_row

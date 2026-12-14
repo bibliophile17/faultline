@@ -43,6 +43,7 @@ class EventKind(StrEnum):
     SANDBOX_FINISHED = "sandbox_finished"
     CONTEXT_COMPACTED = "context_compacted"
     CONTEXT_EPISODE = "context_episode"
+    OPERATION_RESULT = "operation_result"  # what the supervisor concluded for one operation
 
 
 class Event(Model):
