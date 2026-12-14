@@ -39,6 +39,8 @@ class EventKind(StrEnum):
     WORKER_SPAWNED = "worker_spawned"
     WORKER_EXITED = "worker_exited"
     JOB_FINISHED = "job_finished"
+    SANDBOX_STARTED = "sandbox_started"
+    SANDBOX_FINISHED = "sandbox_finished"
 
 
 class Event(Model):

@@ -2,7 +2,7 @@
 
 A laboratory for checking whether an agent's success claim matches what actually happened.
 
-## Status: Phase 3 (async execution)
+## Status: Phase 4 (Docker sandboxes)
 
 Verified on Linux, Python 3.12. Windows has not been verified.
 
@@ -24,7 +24,43 @@ Added in Phase 3 (`WorkerPool`):
 - Queue wait, run time, attempt duration and worker CPU time
 
 Not implemented: agent loop, trace inspection, diff and replay, policy comparison,
-sandboxing, benchmarks, token cost.
+benchmarks, token cost.
+
+## Sandbox (Phase 4)
+
+`DockerSandbox` runs each command in a new container and removes it afterwards.
+
+- No network, read-only root, no host mounts, UID 65534, no capabilities,
+  `no-new-privileges`
+- Limits: CPU rate, CPU seconds per process, memory (no swap), process count, wall time,
+  output size, and disk as a size-capped `tmpfs` at `/work`
+- A database snapshot goes in on stdin and a new one comes out. A run that times out,
+  runs out of memory or otherwise fails returns no snapshot, and its state is lost
+- Without a Linux Docker daemon that enforces the limits, plus the image, it raises
+  `SandboxUnavailable`. It never runs on the host instead
+
+Verified against Docker Engine 29.1.3 on Linux with cgroup v1, using a locally assembled
+image because no registry was reachable. **`docker/Dockerfile`, cgroup v2, Docker
+Desktop, Windows and the CI sandbox job have not been run.**
+
+```powershell
+docker build -f docker/Dockerfile -t faultline-sandbox:0.1 .
+$env:FAULTLINE_REQUIRE_DOCKER = "1"   # fail instead of skip when Docker is unavailable
+pytest tests\sandbox -v
+python examples\phase4_sandbox_demo.py
+```
+
+Limits of the sandbox:
+
+- Containers share a kernel. Do not treat this as safe for hostile code.
+- The returned database, including its ledger, is produced inside the sandbox. Isolation
+  protects the host; it does not make that evidence tamper-proof.
+- Snapshots pass through stdin and stdout, so size is bounded by `output_bytes`
+  (base64 adds about a third).
+- If the parent dies, a container can keep running. `remove_orphans()` removes all
+  FAULTLINE containers, so call it only when no run is active.
+- `WorkerPool` and `Supervisor` still run workers on the host.
+- The base image is pinned by tag, not digest.
 
 ## Pool behaviour
 

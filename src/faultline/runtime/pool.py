@@ -5,14 +5,15 @@ import contextlib
 import sqlite3
 import time
 from collections import deque
-from collections.abc import Coroutine, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self
+from typing import Self
 
 from faultline.core.models import Model, Operation, new_id
 from faultline.environment.executions import Action, ExecutionStore, OperationConflict
 from faultline.faults.process import ProcessFault
+from faultline.runtime.asyncutil import finish as _finish
 from faultline.runtime.states import ExecutionState
 from faultline.runtime.supervisor import parse_output, worker_command
 from faultline.tracing.events import EventKind, EventLog
@@ -45,22 +46,6 @@ class JobResult(Model):
     run_ns: int = 0
     worker_cpu_ns: int = 0  # sum over workers that reported it
     unmeasured_workers: int = 0  # crashed or killed: CPU time unknown, not zero
-
-
-async def _finish[T](awaitable: Coroutine[Any, Any, T] | asyncio.Future[T]) -> T:
-    """Wait for a step to complete even if cancelled, then re-raise the cancellation."""
-    task = asyncio.ensure_future(awaitable)
-    cancelled = False
-    while not task.done():
-        try:
-            await asyncio.wait({task})
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        if not task.cancelled():
-            task.exception()  # retrieved; cancellation takes precedence
-        raise asyncio.CancelledError
-    return task.result()
 
 
 class Job:
