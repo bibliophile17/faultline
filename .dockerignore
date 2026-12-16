@@ -1,3 +1,4 @@
 **
 !src/faultline/**
+!docker/constraints.txt
 **/__pycache__

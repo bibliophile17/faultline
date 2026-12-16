@@ -44,6 +44,15 @@ class EventKind(StrEnum):
     CONTEXT_COMPACTED = "context_compacted"
     CONTEXT_EPISODE = "context_episode"
     OPERATION_RESULT = "operation_result"  # what the supervisor concluded for one operation
+    AGENT_DELEGATED = "agent_delegated"  # parent assigned tasks to a child
+    AGENT_ATTEMPT = "agent_attempt"  # a child asked the supervisor to run an operation
+    AGENT_RETRY = "agent_retry"  # retries charged to the shared budget
+    AGENT_RESULT = "agent_result"  # what a child reported for a task
+    AGENT_BLOCKED = "agent_blocked"  # a task cannot run: dependency failed, or retries denied
+    AGENT_CANCELLED = "agent_cancelled"  # cancellation or deadline reached a task
+    AGENT_DUPLICATE_BLOCKED = "agent_duplicate_blocked"  # the gate refused a second operation ID
+    PARENT_DECISION = "parent_decision"  # the parent's final claim and its grounds
+    MULTI_EPISODE = "multi_episode"  # the verified outcome of a multi-agent run
 
 
 class Event(Model):
