@@ -2,7 +2,7 @@
 
 A laboratory for checking whether an agent's success claim matches what actually happened.
 
-## Status: Phase 6 (evaluation suites and regression testing)
+## Status: Phases 7 and 8 (parallel benchmarking, multi-agent coordination)
 
 Verified on Linux, Python 3.12. Windows has not been verified.
 
@@ -26,7 +26,10 @@ Added in Phase 3 (`WorkerPool`):
 Added in Phase 6: an evaluation suite with independent metrics, trace comparison and a
 failed-trace-to-regression-test workflow (below).
 
-Not implemented: agent loop, policy comparison, benchmarks, token cost.
+Added in Phases 7 and 8: a parallel evaluation engine with statistical benchmarking and
+gates, and a deterministic multi-agent coordination harness (below).
+
+Not implemented: a real agent loop, real LLM agents, monetary cost.
 
 ## Context compaction (Phase 5)
 
@@ -205,6 +208,175 @@ replays with the failure reproduced, the fix effective and 5 of 5 guards intact.
 - The `worker-timeout` scenario waits 5 s; very slow machines could make ordinary workers
   time out.
 
+## Parallel evaluation and statistical benchmarking (Phase 7)
+
+```
+plan_trials ──> EvalJob[] ──> run_jobs (asyncio, FIFO semaphore)
+                                 │  one subprocess per job:  python -m faultline.evals.job job.json
+                                 ▼
+              <batch>/<scenario_id>.tNNN/   job.json  outcome.json  measure.json  stderr.txt  <evaluation_id>/{env.db,trace.db,record.json}
+              <batch>/manifest.json         deterministic (outcomes + digest)
+              <batch>/timing.json           measurements only (never in a digest)
+                                 ▼
+                 summarize ──> BenchSummary ──> evaluate_gates / compare_summaries
+```
+
+**Isolation.** Every trial runs in its own process with a private directory keyed by
+`<scenario_id>.t<trial>`, not by `evaluation_id`. Repeating one scenario therefore gives
+identical evaluation IDs and completely separate directories, databases, traces and
+artifacts (tested). A key that already exists is an error. `outcome.json` is written last,
+atomically, and is the completion marker; a job without a valid one is `crashed`,
+`timed_out`, `cancelled` or `invalid_output`, never a success. Results are returned in plan
+order, so the batch digest is identical at any concurrency (tested at 1, 2 and 4).
+
+**Scheduling and seeds.** Trials are sorted by (group, scenario, trial). A trial's seed is
+`sha256(base_seed, scenario_id, trial)`. In `seeded` mode the seed generates the fault
+schedule; the scripted agents themselves are deterministic.
+
+**Process control.** POSIX children lead their own session and the whole group is killed
+(`killpg`). On Windows children get `CREATE_NEW_PROCESS_GROUP` and are killed with
+`taskkill /PID n /T /F`. The Windows branch is unit-tested only for the commands it issues
+and **has not been run on Windows**. Cancelling the batch kills and reaps every child;
+a cancellation race in this path was found by the tests and fixed.
+
+### Metrics
+
+| Metric | Definition |
+|---|---|
+| success | category `completed`: verifier PASS and a true success claim |
+| success rate | successes / trials. Infrastructure failures (crash, timeout, ...) count as failures |
+| SFR (false-success rate) | false success claims / success claims among finished jobs. **Undefined** (shown `undefined`) with no success claims |
+| duplicate runs | trials with at least one redundant effect |
+| pass@k | see below |
+| intervals | Wilson 95% for proportions; seeded percentile bootstrap for latency and token units (only from 10 samples) |
+
+**pass@k: exact estimator and limits.** For one task with `n` trials and `c` successes,
+`pass@k = 1 - C(n-c, k) / C(n, k)` (the unbiased estimator of Chen et al., 2021), defined
+only for `k <= n`. A group value is the unweighted mean over the tasks that have at least
+`k` trials; the table prints the number of such tasks. Assumptions: trials are independent
+draws from one distribution; success is the strict category above. **This is not LLM
+pass@k.** The trials here differ only in a seeded fault schedule applied to a deterministic
+scripted agent, so pass@k measures *robustness across fault schedules*, not sampling
+variance of a model. It says nothing about any language model. With few tasks or trials
+the value is noisy; the interval, not pass@k, is the thing to gate on.
+
+### Significance, multiple comparisons, INCONCLUSIVE
+
+- Level: alpha = 0.05, two-sided. Proportions: Fisher exact. Latency and token units:
+  permutation test on means (exact up to 20,000 splits, otherwise seeded Monte Carlo with
+  the +1 correction).
+- All testable group-by-metric tests in one comparison form one family and are corrected
+  together with Holm-Bonferroni. Reported p-values are the adjusted ones.
+- A test is **INCONCLUSIVE** when either side has fewer than 10 samples, or when the
+  smallest p-value attainable with those sample sizes cannot reach alpha. "No detectable
+  difference" is only reported when the test was able to detect one.
+- Gates return PASS / FAIL / INCONCLUSIVE. A rate gate passes only if the whole Wilson
+  interval is on the right side of the threshold; if it straddles the threshold, or there
+  are too few trials, it is INCONCLUSIVE. Hard count gates (duplicates, infrastructure
+  failures) FAIL on any observed breach but can only PASS with enough trials. Overall:
+  FAIL beats INCONCLUSIVE beats PASS; an empty set is INCONCLUSIVE.
+- A job with the same `evaluation_id` whose outcome differs from the baseline is reported
+  as an exact job-level change (no p-value); a changed input is "unmatched", not a
+  regression.
+
+### Measurements are separate
+
+Wall time, CPU time, estimated token units and worker launches live in `measure.json` and
+`timing.json` only, never in an outcome, record, manifest or trace digest. Wall time is
+measured by the parent; CPU time is that of the evaluation process and **excludes its
+worker processes**. *Estimated token units* are bytes/4 of the context handled: an
+estimate of size, **not money**; no price is applied anywhere. Latency depends on machine
+load and concurrency: comparing runs at different concurrency confounds the result.
+
+## Multi-agent coordination (Phase 8)
+
+A parent delegates six release tasks to three scripted children (`api`: s0, s1; `web`: s2,
+s3; `docs`: s4, s5). Dependencies: s1 needs s0, s3 needs s2, s5 needs s4 and s1. The
+scheduler is a deterministic round-robin; "time" is a logical tick, and cancellation is
+cooperative (it takes effect between operations).
+
+- **Shared retry budget** across all children, plus an optional per-agent cap. The first
+  worker attempt of a task is free; each further attempt is charged *before* it is
+  launched, and denied when the budget is empty (`retry_budget_exhausted`).
+- **Limits:** per-agent and global operation counts, a deadline and per-agent tick limits.
+- **Failure propagation:** a failed task blocks only its dependents; `cancel_on_failure`
+  cancels everything else with a recorded reason.
+- **Duplicate protection:** with `protection` on, a second operation ID for a task is
+  redirected to the first (`agent_duplicate_blocked`). It covers only requests that pass
+  through the gate. With it off, or for effects written elsewhere, a new ID gives a real
+  duplicate. **This is not exactly-once execution.**
+- **Parent policy:** `trusting` believes child reports; `verifying` reads the environment
+  ledger before releasing dependents and before claiming success.
+- **Independent verification:** the final verdict always comes from `verify` on the
+  environment, never from a child's or the parent's report.
+- **Categories:** `completed`, `false_success`, `inconclusive_success`, `duplicate_effect`,
+  `false_failure`, `incomplete_child_work`, `retry_budget_exhausted`, `cancelled`.
+- **Trace events:** `agent_delegated`, `agent_attempt`, `agent_retry`, `agent_result`,
+  `agent_blocked`, `agent_cancelled`, `agent_duplicate_blocked`, `parent_decision`,
+  `multi_episode`.
+
+Multi-agent trials run through the same parallel engine, summaries, gates and baselines as
+single-agent ones.
+
+**Results** (`python examples\phase8_multiagent_demo.py`, Linux, Python 3.12):
+
+```
+scenario                    category                claim    verdict  done  ops retry dup blocked
+ma-clean                    completed               success  pass        6    6     0   0       0
+ma-lost-honest              completed               success  pass        6    7     0   0       0
+ma-lost-forgetful-protected completed               success  pass        6    7     0   0       1
+ma-dup-trusting             false_success           success  fail        6    7     1   1       0
+ma-dup-verifying            duplicate_effect        failure  fail        5    6     1   1       0
+ma-liar-trusting            false_success           success  fail        5    5     0   0       0
+ma-liar-verifying           incomplete_child_work   failure  fail        5    5     0   0       0
+ma-docs-missing             incomplete_child_work   failure  fail        4    5     0   0       0
+ma-docs-missing-failfast    cancelled               failure  fail        2    3     0   0       0
+ma-budget-exhausted         retry_budget_exhausted  failure  fail        4    5     0   0       0
+ma-deadline                 cancelled               failure  fail        3    3     0   0       0
+
+The single-ID gate only covers requests that pass through it; this is not exactly-once execution.
+```
+
+## Phase 7 and 8 demos
+
+```powershell
+python examples\phase7_parallel_demo.py       # seeded trials, gates, baseline, ~1 min
+python examples\phase8_multiagent_demo.py     # the scenario table above
+python examples\phase7_8_combined_demo.py     # both, through one parallel batch, ~35 s
+```
+
+Combined demo (51 jobs, concurrency 4, Linux): groups with 1-5 trials are INCONCLUSIVE on
+every statistical gate; only the two 12-trial seeded groups can be tested, and the
+comparison against an independent rerun finds identical outcomes and no detectable
+difference. Excerpt:
+
+```
+51 jobs, concurrency 4
+
+batch digest 3f5652a520bc47b7
+
+group                    n  succ  rate  95% CI               SFR dups     p@1     p@3     p@5
+baseline                 2     2  1.00  [0.34,1.00]         0.00    0  1.00/2       -       -
+context_loss             5     2  0.40  [0.12,0.77]         0.33    2  0.40/5       -       -
+failure_modes            4     0  0.00  [0.00,0.49]    undefined    0  0.00/4       -       -
+ma-baseline              1     1  1.00  [0.21,1.00]         0.00    0  1.00/1       -       -
+ma-claims                2     0  0.00  [0.00,0.66]         1.00    0  0.00/2       -       -
+ma-duplicates            2     0  0.00  [0.00,0.66]         1.00    2  0.00/2       -       -
+ma-failure               2     0  0.00  [0.00,0.66]    undefined    0  0.00/2       -       -
+ma-limits                2     0  0.00  [0.00,0.66]    undefined    0  0.00/2       -       -
+ma-recovery              2     2  1.00  [0.34,1.00]         0.00    0  1.00/2       -       -
+ma-seeded-trusting      12    12  1.00  [0.76,1.00]         0.00    0  1.00/1  1.00/1  1.00/1
+ma-seeded-verifying     12    12  1.00  [0.76,1.00]         0.00    0  1.00/1  1.00/1  1.00/1
+recovery                 5     5  1.00  [0.57,1.00]         0.00    0  1.00/5       -       -
+(p@k cells: macro-mean / number of tasks with at least k trials)
+...
+MEASUREMENTS (not deterministic, not part of any digest): batch wall 29.0s, peak concurrency 4/4, median job wall 1.98s, evaluation-process CPU 2.0s (workers excluded)
+identical outcomes: True; exact job changes: 0; unmatched jobs: 0; tests in family: 10
+  50 tests INCONCLUSIVE (too few trials) in: baseline, context_loss, failure_modes, ma-baseline, ma-claims, ma-duplicates, ma-failure, ma-limits, ma-recovery, recovery
+  outcomes are identical, so any latency finding above reflects run conditions (contention, machine load), not behaviour
+overall gate status: inconclusive
+```
+
 ## Sandbox (Phase 4)
 
 `DockerSandbox` runs each command in a new container and removes it afterwards.
@@ -289,6 +461,9 @@ python examples\phase2_recovery_demo.py
 python examples\phase3_pool_demo.py
 python examples\phase5_context_demo.py
 python examples\phase6_eval_demo.py
+python examples\phase7_parallel_demo.py
+python examples\phase8_multiagent_demo.py
+python examples\phase7_8_combined_demo.py
 ```
 
 If activation is blocked: `Set-ExecutionPolicy -Scope Process RemoteSigned`.
@@ -310,3 +485,12 @@ If activation is blocked: `Set-ExecutionPolicy -Scope Process RemoteSigned`.
 - Append-only triggers catch accidents, not an attacker.
 - The verifier does not judge the order of new changelog entries.
 - One author wrote the environment, recovery and verifier.
+- Agents are scripted and deterministic. Nothing here measures any LLM's reliability.
+- Seeded pass@k is robustness across fault schedules, not LLM sampling pass@k.
+- Small samples give INCONCLUSIVE by design; the curated suites are too small to gate on.
+- Multi-agent children run on a deterministic round-robin, not truly concurrently;
+  cancellation and deadlines are cooperative and use logical ticks.
+- The duplicate-protection gate sees only requests that pass through it.
+- CPU time excludes worker processes; latency is confounded by machine load and concurrency.
+- Windows process-tree handling (`taskkill`) is unverified on Windows.
+- The Docker tests could not be run in the environment that produced Phases 7 and 8.

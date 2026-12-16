@@ -1,0 +1,7 @@
+# Exact versions the test suite was run against (Phases 1-8). Each has a wheel for
+# linux/amd64 and linux/arm64 on CPython 3.12, so the image never compiles anything.
+pydantic==2.14.4
+pydantic-core==2.50.5
+annotated-types==0.8.0
+typing-extensions==4.16.0
+typing-inspection==0.4.5

@@ -289,3 +289,15 @@ def test_context_experiment_runs_inside_the_sandbox() -> None:
         "print(r.verdict, r.redundant_effects)"
     )
     assert result.stdout.split() == [b"pass", b"0"], result.stderr
+
+
+def test_multi_agent_harness_runs_inside_the_sandbox() -> None:
+    result = python(
+        "from pathlib import Path\n"
+        "from faultline.agents.suite import multi_curated\n"
+        "from faultline.agents.harness import run_multi\n"
+        "s = next(m for m in multi_curated() if m.scenario_id == 'ma-clean')\n"
+        "r = run_multi(s, Path('/work/ma'))\n"
+        "print(r.category.value, r.result.verdict.value)"
+    )
+    assert result.stdout.split() == [b"completed", b"pass"], result.stderr
