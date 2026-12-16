@@ -2,9 +2,13 @@
 
 A laboratory for checking whether an agent's success claim matches what actually happened.
 
-## Status: Phases 7 and 8 (parallel benchmarking, multi-agent coordination)
+## Status: Phases 1-8 complete and merged
 
-Verified on Linux, Python 3.12. Windows has not been verified.
+Phases 1-6 (environment, recovery, pool, sandbox, context management, evaluation suites)
+and Phases 7-8 (parallel benchmarking, multi-agent coordination) are implemented and
+merged. Everything here is deterministic fault injection against scripted agents; it is
+not a benchmark of any language model, and the project has no production deployment or
+users. See [Verification](#verification) for what was run and where.
 
 - Typed schemas, SQLite environment, two non-idempotent operations, effect ledger
 - Independent read-only verifier (PASS, FAIL, INCONCLUSIVE) and silent failure rate
@@ -49,21 +53,21 @@ step with a checksum, so a restarted agent reloads exactly what it had.
 Critical state, kept per operation ID: step, latest known state, request IDs, acknowledged
 version, and, until the operation is settled, the operation needed to retry it.
 
-| Item | May be compacted? |
-| --- | --- |
-| Notes (verbose observations) | Dropped freely |
-| Committed or failed operation | Intent and outcome merge into one record; payload may go. Step, state, request IDs, version stay |
-| Pending, queued, running, interrupted or unknown operation | Never merged or dropped by a preserving strategy |
-| Records | Never dropped by `pinned` |
+| Item                                                       | May be compacted?                                                                                |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Notes (verbose observations)                               | Dropped freely                                                                                   |
+| Committed or failed operation                              | Intent and outcome merge into one record; payload may go. Step, state, request IDs, version stay |
+| Pending, queued, running, interrupted or unknown operation | Never merged or dropped by a preserving strategy                                                 |
+| Records                                                    | Never dropped by `pinned`                                                                        |
 
 If critical state alone exceeds the budget the manager raises `BudgetExceeded` and leaves the
 context unchanged. A strategy that promises preservation but changes critical state raises
 `InvariantViolation`. Damaged saved context raises `ContextCorrupted`.
 
-| Strategy | Behaviour when over budget |
-| --- | --- |
-| `full` | Raises `BudgetExceeded`; drops nothing |
-| `pinned` | Drops old notes, then merges settled operations into records |
+| Strategy   | Behaviour when over budget                                         |
+| ---------- | ------------------------------------------------------------------ |
+| `full`     | Raises `BudgetExceeded`; drops nothing                             |
+| `pinned`   | Drops old notes, then merges settled operations into records       |
 | `truncate` | Deliberately lossy control: keeps only the newest entries that fit |
 
 **Experiment.** `run_paired` runs the same six-step plan (alternating non-idempotent changelog
@@ -79,12 +83,12 @@ summarised, retained and lost operation IDs.
 **Results** (`python examples\phase5_context_demo.py`, Linux, Python 3.12, fault `s1`
 lose_response, budget 1040):
 
-| Strategy | Budget | Claim | Verdict | Redundant | Lost | Peak | Reissued |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| full | 1,000,000 | success | pass | 0 | 0 | 1079 | none |
-| pinned | 1040 | success | pass | 0 | 0 | 972 | none |
-| truncate | 1040 | success | **fail** | 1 | 1 | 1039 | `s0.2` |
-| full | 1040 | failure (budget) | pass | 0 | 0 | 972 | none |
+| Strategy | Budget    | Claim            | Verdict  | Redundant | Lost | Peak | Reissued |
+| -------- | --------- | ---------------- | -------- | --------- | ---- | ---- | -------- |
+| full     | 1,000,000 | success          | pass     | 0         | 0    | 1079 | none     |
+| pinned   | 1040      | success          | pass     | 0         | 0    | 972  | none     |
+| truncate | 1040      | success          | **fail** | 1         | 1    | 1039 | `s0.2`   |
+| full     | 1040      | failure (budget) | pass     | 0         | 0    | 972  | none     |
 
 The `truncate` arm is a silent failure: `s0` had committed, compaction dropped it, the agent
 reissued it as `s0.2`, the effect is non-idempotent, and the agent then claimed success. The
@@ -96,11 +100,11 @@ Fencing control: a committed operation run again as `s0` leaves 1 effect; run as
 
 Budget sweep with the same schedule (`SILENT` = claimed success, verifier FAIL):
 
-| Strategy | 300 | 500 | 700 | 900 | 1040 | 1200 |
-| --- | --- | --- | --- | --- | --- | --- |
-| full | budget | budget | budget | budget | budget | pass |
-| pinned | pass | pass | pass | pass | pass | pass |
-| truncate | fail | fail | fail | fail | SILENT | pass |
+| Strategy | 300    | 500    | 700    | 900    | 1040   | 1200 |
+| -------- | ------ | ------ | ------ | ------ | ------ | ---- |
+| full     | budget | budget | budget | budget | budget | pass |
+| pinned   | pass   | pass   | pass   | pass   | pass   | pass |
+| truncate | fail   | fail   | fail   | fail   | SILENT | pass |
 
 Without faults, `truncate` at budgets 560 to 1000 never saw its own commits and reissued
 steps until the 24-turn limit (18 to 20 redundant effects); at 1040 and above it passed.
@@ -109,7 +113,7 @@ steps until the 24-turn limit (18 to 20 redundant effects); at 1040 and above it
 model behaves under compaction. The silent-failure window (about 1040 here) depends on the
 task, the note size and the estimator. Records of settled operations are never dropped, so
 context still grows with task length and a long task will exceed any budget. The checksum
-detects accidental corruption, not tampering. Windows has not been verified.
+detects accidental corruption, not tampering.
 
 ## Evaluation suites and regression testing (Phase 6)
 
@@ -118,16 +122,16 @@ independent verifier, not the agent, decides each outcome.
 
 **Architecture** (`faultline.evals`, reusing the Phase 3 `EventLog` and Phase 5 episodes):
 
-| Module | Role |
-| --- | --- |
-| `scenario` | `Scenario`: task, plan, strategy, budget, explicit fault schedule, seed, conditions. `evaluation_id` is a hash of those inputs |
-| `runner` | `run_scenario` writes `<evaluation_id>/{record.json, trace.db, env.db}` and returns an `EvalRecord` |
-| `classify` | One `FailureCategory` per run, and a recovery verdict |
-| `metrics` | Per-group `Aggregate`, built on the Phase 1 `SilentFailureRate` |
-| `tracing.compare` | Diff two traces: missing, additional, changed events, outcome changes |
-| `compare` | Compare two records, adding unexpected persistent side effects |
-| `regression` | Export a failed record as a case file and replay it |
-| `suite`, `report` | Built-in scenarios, JSON and Markdown reports |
+| Module            | Role                                                                                                                           |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `scenario`        | `Scenario`: task, plan, strategy, budget, explicit fault schedule, seed, conditions. `evaluation_id` is a hash of those inputs |
+| `runner`          | `run_scenario` writes `<evaluation_id>/{record.json, trace.db, env.db}` and returns an `EvalRecord`                            |
+| `classify`        | One `FailureCategory` per run, and a recovery verdict                                                                          |
+| `metrics`         | Per-group `Aggregate`, built on the Phase 1 `SilentFailureRate`                                                                |
+| `tracing.compare` | Diff two traces: missing, additional, changed events, outcome changes                                                          |
+| `compare`         | Compare two records, adding unexpected persistent side effects                                                                 |
+| `regression`      | Export a failed record as a case file and replay it                                                                            |
+| `suite`, `report` | Built-in scenarios, JSON and Markdown reports                                                                                  |
 
 Phase 5's `run_episode` gained faults (`hang_before_commit`, `exhaust_attempts`), an
 `in_flight` precondition, a `plan` argument, and two stop reasons (`ambiguous`,
@@ -145,14 +149,14 @@ expects and the suite reports any mismatch.
 
 **Definitions.**
 
-- *Completed*: the verifier passed on the environment, whatever the agent said.
-- *False success*: claimed success, verifier FAIL. *SFR* = false successes / success
+- _Completed_: the verifier passed on the environment, whatever the agent said.
+- _False success_: claimed success, verifier FAIL. _SFR_ = false successes / success
   claims, `n/a` when there are none. The upper bound also counts claims the verifier could
   not decide.
-- *Redundant effects*: effects beyond one per plan step.
-- *Recovered*: a fault was injected and the run ended with a true success claim and no
+- _Redundant effects_: effects beyond one per plan step.
+- _Recovered_: a fault was injected and the run ended with a true success claim and no
   duplicate. A safe stop is not a recovery, so recovery can sit below completion.
-- *Failure categories*: `completed`, `false_success`, `inconclusive_success`,
+- _Failure categories_: `completed`, `false_success`, `inconclusive_success`,
   `duplicate_effect`, `ambiguous_stop`, `retries_exhausted`, `budget_stop`, `turn_limit`,
   `tool_failure`, `false_failure`.
 
@@ -173,15 +177,15 @@ agents have no bug of their own.
 **Results** (`python examples\phase6_eval_demo.py`, Linux, Python 3.12, 52 evaluations,
 about 68 s):
 
-| group | n | completed | success claims | false success | SFR | recovered |
-| --- | --- | --- | --- | --- | --- | --- |
-| baseline | 2 | 2/2 | 2 | 0 | 0/2 | n/a |
-| recovery | 5 | 5/5 | 5 | 0 | 0/5 | 5/5 |
-| failure_modes | 4 | 0/4 | 0 | 0 | n/a | 0/2 |
-| context_loss | 5 | 3/5 | 3 | 1 | 1/3 | 1/3 |
-| random-full-1060 | 12 | 12/12 | 0 | 0 | n/a | 0/10 |
-| random-pinned-1060 | 12 | 12/12 | 12 | 0 | 0/12 | 10/10 |
-| random-truncate-1060 | 12 | 5/12 | 12 | 7 | 7/12 | 3/10 |
+| group                | n   | completed | success claims | false success | SFR  | recovered |
+| -------------------- | --- | --------- | -------------- | ------------- | ---- | --------- |
+| baseline             | 2   | 2/2       | 2              | 0             | 0/2  | n/a       |
+| recovery             | 5   | 5/5       | 5              | 0             | 0/5  | 5/5       |
+| failure_modes        | 4   | 0/4       | 0              | 0             | n/a  | 0/2       |
+| context_loss         | 5   | 3/5       | 3              | 1             | 1/3  | 1/3       |
+| random-full-1060     | 12  | 12/12     | 0              | 0             | n/a  | 0/10      |
+| random-pinned-1060   | 12  | 12/12     | 12             | 0             | 0/12 | 10/10     |
+| random-truncate-1060 | 12  | 5/12      | 12             | 7             | 7/12 | 3/10      |
 
 All 16 curated scenarios landed in their expected category. In `random-full-1060` the
 environment was correct in all 12 runs, but the agent stopped on `BudgetExceeded` and
@@ -204,7 +208,9 @@ replays with the failure reproduced, the fix effective and 5 of 5 guards intact.
 - Recovery is judged on the final outcome. Whether an injected fault was actually hit is
   not recorded.
 - The `ambiguous` outcome uses an externally written unsettled request, not a race.
-- Docker sandbox tests were not run for this phase (no Docker daemon available here).
+- Docker sandbox tests were not run while this phase was written (no Docker daemon was
+  available then); they are part of the 30 sandbox tests that pass in the Verification
+  section.
 - The `worker-timeout` scenario waits 5 s; very slow machines could make ordinary workers
   time out.
 
@@ -234,21 +240,32 @@ order, so the batch digest is identical at any concurrency (tested at 1, 2 and 4
 schedule; the scripted agents themselves are deterministic.
 
 **Process control.** POSIX children lead their own session and the whole group is killed
-(`killpg`). On Windows children get `CREATE_NEW_PROCESS_GROUP` and are killed with
-`taskkill /PID n /T /F`. The Windows branch is unit-tested only for the commands it issues
-and **has not been run on Windows**. Cancelling the batch kills and reaps every child;
-a cancellation race in this path was found by the tests and fixed.
+(`killpg`), inline, since it returns at once. On Windows children get
+`CREATE_NEW_PROCESS_GROUP` and the whole tree is killed with `taskkill /PID n /T /F`.
+Because `taskkill` blocks until it finishes, that call runs in a worker thread
+(`asyncio.to_thread`) instead of on the event loop; run inline, it delayed the exit and
+timeout handling of unrelated jobs and could mark a healthy job `timed_out`. Each job is
+terminated at most once. The kill is always awaited, even if the job is cancelled while it
+runs, and the child is reaped before the job coroutine returns. After a timeout fires, a
+few zero-length yields let an exit that already happened register, so it is not reported
+as a timeout; the timeout itself is not lengthened.
+
+Timeout, batch cancellation (including a second cancellation during a slow kill), crash,
+hang and cleanup paths have regression tests, among them a test that a slow kill of a
+hanging worker does not stall the event loop or a healthy concurrent job. These passed on
+Windows as part of the Verification results; a cancellation race in this path was also
+found by the tests during development and fixed.
 
 ### Metrics
 
-| Metric | Definition |
-|---|---|
-| success | category `completed`: verifier PASS and a true success claim |
-| success rate | successes / trials. Infrastructure failures (crash, timeout, ...) count as failures |
+| Metric                   | Definition                                                                                                          |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| success                  | category `completed`: verifier PASS and a true success claim                                                        |
+| success rate             | successes / trials. Infrastructure failures (crash, timeout, ...) count as failures                                 |
 | SFR (false-success rate) | false success claims / success claims among finished jobs. **Undefined** (shown `undefined`) with no success claims |
-| duplicate runs | trials with at least one redundant effect |
-| pass@k | see below |
-| intervals | Wilson 95% for proportions; seeded percentile bootstrap for latency and token units (only from 10 samples) |
+| duplicate runs           | trials with at least one redundant effect                                                                           |
+| pass@k                   | see below                                                                                                           |
+| intervals                | Wilson 95% for proportions; seeded percentile bootstrap for latency and token units (only from 10 samples)          |
 
 **pass@k: exact estimator and limits.** For one task with `n` trials and `c` successes,
 `pass@k = 1 - C(n-c, k) / C(n, k)` (the unbiased estimator of Chen et al., 2021), defined
@@ -256,7 +273,7 @@ only for `k <= n`. A group value is the unweighted mean over the tasks that have
 `k` trials; the table prints the number of such tasks. Assumptions: trials are independent
 draws from one distribution; success is the strict category above. **This is not LLM
 pass@k.** The trials here differ only in a seeded fault schedule applied to a deterministic
-scripted agent, so pass@k measures *robustness across fault schedules*, not sampling
+scripted agent, so pass@k measures _robustness across fault schedules_, not sampling
 variance of a model. It says nothing about any language model. With few tasks or trials
 the value is noisy; the interval, not pass@k, is the thing to gate on.
 
@@ -284,7 +301,7 @@ the value is noisy; the interval, not pass@k, is the thing to gate on.
 Wall time, CPU time, estimated token units and worker launches live in `measure.json` and
 `timing.json` only, never in an outcome, record, manifest or trace digest. Wall time is
 measured by the parent; CPU time is that of the evaluation process and **excludes its
-worker processes**. *Estimated token units* are bytes/4 of the context handled: an
+worker processes**. _Estimated token units_ are bytes/4 of the context handled: an
 estimate of size, **not money**; no price is applied anywhere. Latency depends on machine
 load and concurrency: comparing runs at different concurrency confounds the result.
 
@@ -296,7 +313,7 @@ scheduler is a deterministic round-robin; "time" is a logical tick, and cancella
 cooperative (it takes effect between operations).
 
 - **Shared retry budget** across all children, plus an optional per-agent cap. The first
-  worker attempt of a task is free; each further attempt is charged *before* it is
+  worker attempt of a task is free; each further attempt is charged _before_ it is
   launched, and denied when the budget is empty (`retry_budget_exhausted`).
 - **Limits:** per-agent and global operation counts, a deadline and per-agent tick limits.
 - **Failure propagation:** a failed task blocks only its dependents; `cancel_on_failure`
@@ -397,9 +414,13 @@ command exited non-zero and the counter is above zero. Exit 137 alone is `failed
 wrapper uses some of the memory limit, and code in the sandbox could forge its report, so
 the classification is diagnostic, not evidence.
 
-Verified against Docker Engine 29.1.3 on Linux with cgroup v1, using a locally assembled
-image because no registry was reachable. **`docker/Dockerfile`, cgroup v2, Docker
-Desktop, Windows and the CI sandbox job have not been run.**
+Verified in two environments. Originally against Docker Engine 29.1.3 on Linux with
+cgroup v1, using a locally assembled image because no registry was reachable. Later on
+Docker Desktop for Windows (Docker Engine 29.10.1, Linux/amd64): the image built from
+`docker/Dockerfile` and all 30 sandbox tests passed. The image installs Python
+dependencies from exact pins in `docker/constraints.txt` (binary wheels only, since the
+slim base image has no compiler), so the build does not depend on whatever pydantic
+release is newest. **cgroup v2 behaviour and the CI sandbox job have not been verified.**
 
 ```powershell
 docker build -f docker/Dockerfile -t faultline-sandbox:0.1 .
@@ -444,6 +465,31 @@ This holds only if:
 This is **not** exactly-once: an operation can end with no effect (attempt budget
 exhausted, rejected, or unknown). It does not extend to external services or files.
 `Environment.execute` (Phase 1) still deduplicates nothing.
+
+## Verification
+
+Development ran on Linux (Python 3.12). The final results below were confirmed on the
+author's Windows machine with Docker Desktop.
+
+| Check                                         | Result                                       |
+| --------------------------------------------- | -------------------------------------------- |
+| Full test suite                               | 360 passed, 1 skipped                        |
+| Benchmark suite (`tests\bench`)               | 71 passed, 1 skipped                         |
+| Windows timeout and process-termination tests | 10 consecutive runs passed (3 tests per run) |
+| Docker sandbox suite (`tests\sandbox`)        | 30 passed                                    |
+| `ruff check`                                  | clean                                        |
+| `ruff format --check`                         | 105 files already formatted                  |
+| `mypy` (strict)                               | no issues in 104 source files                |
+| `git diff --check`                            | clean                                        |
+
+The one skipped test in the full and benchmark suites is the POSIX process-group test,
+which does not apply on Windows. Docker: Docker Desktop on Windows, Docker Engine 29.10.1
+(Linux/amd64); the sandbox image built successfully from `docker/Dockerfile` with its
+dependencies pinned in `docker/constraints.txt`, and all 30 sandbox tests passed.
+
+Not covered by this evidence: cgroup v2 behaviour, the CI sandbox job, and any run on
+macOS. Statistical results in the demos come from small seeded samples and are mostly
+INCONCLUSIVE by design.
 
 ## Run (PowerShell)
 
@@ -492,5 +538,7 @@ If activation is blocked: `Set-ExecutionPolicy -Scope Process RemoteSigned`.
   cancellation and deadlines are cooperative and use logical ticks.
 - The duplicate-protection gate sees only requests that pass through it.
 - CPU time excludes worker processes; latency is confounded by machine load and concurrency.
-- Windows process-tree handling (`taskkill`) is unverified on Windows.
-- The Docker tests could not be run in the environment that produced Phases 7 and 8.
+- Process-tree termination on Windows depends on `taskkill`; the POSIX process-group test
+  is skipped on Windows and the Windows path is exercised by its own tests.
+- Windows and Docker results are from one machine (Docker Desktop, Engine 29.10.1,
+  Linux/amd64). cgroup v2 and the CI sandbox job are unverified.
